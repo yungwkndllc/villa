@@ -3,8 +3,11 @@
 #include "ObjectStoreRegions.hpp"
 #include <vc_object_store/store/GeometryViews.hpp>
 #include <vc_object_store/objects/StoreReader.hpp>
+#include <vc_object_store/Uuid.hpp>
 #include "vc/core/util/QuadSurface.hpp"
 #include "vc/tracer/Tracer.hpp"
+
+#include <map>
 
 using namespace vc::objects;
 
@@ -56,6 +59,50 @@ void SurfaceStoreEdit::guardAttached(TransactionRequest& request) const
         if (collection.reference) expectObject(request, *collection.reference);
 }
 
+namespace {
+bool sameMapping(const std::optional<CheckVolumeMappingOp>& a, const std::optional<CheckVolumeMappingOp>& b)
+{
+    if (!a || !b) return !a && !b;
+    return a->objectUuid == b->objectUuid && a->targetVolume == b->targetVolume && a->targetScale == b->targetScale &&
+           a->mapping.values == b->mapping.values;
+}
+}
+
+void SurfaceStoreEdit::rebaseAttached()
+{
+    // The membership guard is the store's commit sequence, so any commit since
+    // the collections were loaded refuses this editor's writes, also one to
+    // another object (AttachedDocument.hpp: unrelated commits require
+    // reloading). Reload them: when the surface is still at its pin and every
+    // attached collection still has the loaded identity, version and mapping,
+    // the loaded baseline describes the current commit too. Otherwise keep it,
+    // and the write is refused as before.
+    if (!_collections) return;
+    try {
+        const auto status = _session->status(_pin.attachment);
+        if (status.storeUuid != _collections->snapshot.storeUuid || status.generation != _collections->snapshot.generation ||
+            status.commitSequence == _collections->snapshot.commitSequence)
+            return;
+        const auto current = attachedCollections(*_session, _pin.attachment, _uuid, _collections->role, _collections->frame);
+        if (current.snapshot.storeUuid != _collections->snapshot.storeUuid ||
+            current.snapshot.generation != _collections->snapshot.generation ||
+            current.owner != _collections->owner || current.owner != _pin.reference() ||
+            current.collections.size() != _collections->collections.size())
+            return;
+        std::map<std::string, const AttachedCollection*> loaded;
+        for (const auto& collection : _collections->collections) loaded.emplace(util::canonicalUuid(collection.uuid), &collection);
+        for (const auto& collection : current.collections) {
+            const auto found = loaded.find(util::canonicalUuid(collection.uuid));
+            if (found == loaded.end() || found->second->reference != collection.reference ||
+                !sameMapping(found->second->mapping, collection.mapping))
+                return;
+        }
+        _collections->snapshot = current.snapshot;
+    } catch (const std::exception&) {
+        // Unreadable now (an unreachable hosted store): the write decides.
+    }
+}
+
 void SurfaceStoreEdit::saveAttachedCollections(AttachedCollectionsSnapshot& snapshot,
     const std::vector<AttachedCollection>& collections, const nlohmann::json& coordinates)
 {
@@ -63,6 +110,7 @@ void SurfaceStoreEdit::saveAttachedCollections(AttachedCollectionsSnapshot& snap
     settlePending();
     if (!_collections || _collections->role != snapshot.role || _collections->owner.objectUuid != snapshot.owner.objectUuid)
         throw std::runtime_error("Attached collections were not loaded by this editor");
+    rebaseAttached();
     auto next = *_collections;
     const auto receipt = replaceAttachedCollections(*_session, _pin.attachment, next, collections, coordinates);
     _collections = std::move(next);
@@ -74,6 +122,7 @@ TransactionReceipt SurfaceStoreEdit::submitAttached(TransactionRequest request)
 {
     std::lock_guard lock(_mutex);
     settlePending();
+    rebaseAttached();
     guardAttached(request);
     const auto receipt = _session->submit(_pin.attachment, request);
     repin(receipt);
@@ -125,6 +174,7 @@ void SurfaceStoreEdit::save(QuadSurface& surface, const cv::Rect& rect, const st
     auto request = _session->newRequest(_pin.attachment);
     request.generation = _pin.writeGeneration;
     vc::objects::expectObject(request, _pin.reference());
+    rebaseAttached();
     guardAttached(request);
     _session->readStore(_pin.attachment, [&](const StoreReader& reader, const auto&) {
         const GeometrySnapshot snapshot(reader);

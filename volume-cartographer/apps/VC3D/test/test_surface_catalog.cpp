@@ -291,6 +291,67 @@ void checkCorrectionSnapshots(const fs::path& directory)
     }
 }
 
+void checkSaveAfterUnrelatedCommit(const fs::path& directory)
+{
+    // An open surface's editor guards its writes with the store position its
+    // corrections were loaded at. A commit that touches neither the surface nor
+    // its corrections must not refuse its saves; one that changes them must.
+    OpenOptions options; options.author = "unrelated-commit-test";
+    const auto path = directory / "unrelated-commit.vcobj";
+    { auto store = ObjectStore::create(path, options); }
+    auto session = std::make_shared<ObjectStoreSession>();
+    const auto attachment = session->attach(path, options);
+    auto createSurface = [&] {
+        ObjectRecord surface; surface.uuid = util::newUuid(); surface.kind = "surface";
+        surface.meta = nlohmann::json{{"coordinates", volumeCoordinates("volume", 1)}}.dump();
+        auto request = session->newRequest(attachment);
+        request.expectedObjects[surface.uuid] = std::nullopt;
+        request.operations.push_back(CreateObjectOp{objectRecordJson(surface)});
+        request.operations.push_back(PutGeometryOp{surface.uuid,
+            vc::geometry::encode(vc::geometry::Surface{2, 2, {1, 1}, {{0,0,1}, {1,0,1}, {0,1,1}, {1,1,1}}}), {}});
+        session->submit(attachment, request);
+        return surface.uuid;
+    };
+    const auto surface = createSurface();
+    const auto other = createSurface();
+    auto loaded = vc3d::corrections::read(*session, attachment, surface);
+    std::map<uint64_t, nlohmann::json> data{{1, {{"uuid", util::newUuid()}, {"name", "fix"},
+        {"points", {{"7", {{"p", {1., 2., 3.}}}}}}}}};
+    vc3d::corrections::write(*session, attachment, loaded, data, {"volume"});
+
+    const auto opened = SurfaceCatalog::open(session, attachment, {"volume", 1}, surface);
+    SurfaceStoreEdit editor(session, opened.pin, opened.view);
+    auto corrections = vc3d::corrections::read(*session, attachment, surface);
+    editor.watchAttachedCollections(corrections.baseline);
+
+    // Another surface's metadata: a commit unrelated to this surface.
+    session->editCurrent(attachment, {other}, [](const StoreReader&, const std::string& uuid) {
+        return std::vector<TransactionOperation>{SetMetaOp{uuid, "note", "\"first\""}};
+    });
+    (*opened.surface->rawPointsPtr())(0,0)[2] += 1;
+    editor.save(*opened.surface, {0,0,2,2});
+    data.at(1)["points"]["7"]["p"] = {2., 3., 4.};
+    vc3d::corrections::write(*session, attachment, corrections, data, {"volume"}, &editor);
+    vc3d::corrections::GrowthAnnotation annotation; annotation.surfaceUuid = surface;
+    session->editCurrent(attachment, {other}, [](const StoreReader&, const std::string& uuid) {
+        return std::vector<TransactionOperation>{SetMetaOp{uuid, "note", "\"second\""}};
+    });
+    vc3d::corrections::writeGrowthAnnotation(*session, attachment, annotation, {"volume"}, &editor);
+    require(vc3d::corrections::read(*session, attachment, surface).collections.at(1)["points"]["7"]["p"] ==
+                nlohmann::json({2., 3., 4.}),
+            "saves after an unrelated commit are written");
+
+    // Another writer attaches a collection to this surface: membership changed.
+    auto elsewhere = vc3d::corrections::read(*session, attachment, surface);
+    auto added = elsewhere.collections;
+    added.emplace(2, nlohmann::json{{"uuid", util::newUuid()}, {"name", "other"}, {"points", nlohmann::json::object()}});
+    vc3d::corrections::write(*session, attachment, elsewhere, added, {"volume"});
+    (*opened.surface->rawPointsPtr())(0,0)[2] += 1;
+    bool rejected = false;
+    try { editor.save(*opened.surface, {0,0,2,2}); } catch (const TransactionConflict&) { rejected = true; }
+    require(rejected, "a surface save is refused after another writer changed its corrections' membership");
+}
+
 void checkHistoryGenerationSaves(const fs::path& directory)
 {
     const auto path = directory / "generation.vcobj";
@@ -1387,6 +1448,7 @@ int main(int argc, char** argv)
         checkHistoryGenerationSaves(fs::path(dir.path().toStdString()));
         checkReferencedSurfaceSelections(fs::path(dir.path().toStdString()));
         checkCorrectionSnapshots(fs::path(dir.path().toStdString()));
+        checkSaveAfterUnrelatedCommit(fs::path(dir.path().toStdString()));
         checkToolMappingGuards(fs::path(dir.path().toStdString()));
         checkSelectedRegionInput(fs::path(dir.path().toStdString()));
         checkGrowthExclusionSaves(fs::path(dir.path().toStdString()));

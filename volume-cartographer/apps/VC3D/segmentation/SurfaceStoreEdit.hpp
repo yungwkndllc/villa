@@ -70,4 +70,7 @@ private:
     const std::optional<vc::objects::ViewFrame> _view;
     std::optional<vc::objects::AttachedCollectionsSnapshot> _collections;
     void guardAttached(vc::objects::TransactionRequest&) const;
+    // Carry the loaded collections' baseline to the store's current commit
+    // when the surface and its collections are still exactly as loaded.
+    void rebaseAttached();
 };
