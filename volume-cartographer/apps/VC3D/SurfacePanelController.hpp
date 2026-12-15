@@ -106,6 +106,7 @@ public:
     bool isCurrentOnlyFilterEnabled() const;
     bool setTagChecked(Tag tag, bool checked);
     void setSelectionLocked(bool locked);
+    bool selectionLocked() const { return _selectionLocked; }
     // Retires each surface in the store. The interactive caller is responsible
     // for confirmation.
     bool retireSurfaces(const QStringList& surfaceIds, QString* err = nullptr);

@@ -135,6 +135,8 @@ private:
     QJsonObject handleStateGet(const QJsonValue& params);
     QJsonObject handleSegmentsList(const QJsonValue& params);
     QJsonObject handleSegmentsActivate(const QJsonValue& params);
+    // segments.activate of a surface whose geometry is in the store.
+    QJsonObject activateSegment(const QJsonValue& params);
     // Destructive on-disk operations use the same dialog-free cores as the UI.
     QJsonObject handleSegmentsDelete(const QJsonValue& params);
     QJsonObject handleSegmentsRename(const QJsonValue& params);

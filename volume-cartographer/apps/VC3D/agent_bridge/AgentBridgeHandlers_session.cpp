@@ -1,5 +1,6 @@
 #include "agent_bridge/AgentBridgeServer.hpp"
 #include <vc_reader/zarr.hpp>
+#include "agent_bridge/AgentBridgeDialogSuppression.hpp"
 #include "agent_bridge/AgentBridgeInternal.hpp"
 #include <vc_object_store/objects/Project.hpp>
 #include <vc_object_store/Uuid.hpp>
@@ -30,6 +31,7 @@
 #include "CWindow.hpp"
 #include "AxisAlignedSliceController.hpp"
 #include "CState.hpp"
+#include "ObjectStoreRegions.hpp"
 #include "OpenDataResourceSelection.hpp"
 #include "ProjectResources.hpp"
 #include "SegmentationCommandHandler.hpp"
@@ -322,7 +324,70 @@ QJsonObject AgentBridgeServer::handleSegmentsList(const QJsonValue& /*params*/)
 }
 
 
+namespace {
+// Above the download's own stall and retry limits, which report first.
+constexpr int kSurfaceFetchTimeoutMs = 15 * 60 * 1000;
+}  // namespace
+
+
 QJsonObject AgentBridgeServer::handleSegmentsActivate(const QJsonValue& params)
+{
+    const std::string segmentId = params.toObject().value("segmentId").toString().toStdString();
+    CState* state = _window ? _window->_state : nullptr;
+    SurfaceCatalog* catalog = _window ? _window->_surfaceCatalog.get() : nullptr;
+    SurfacePanelController* panel = _window ? _window->_surfacePanel.get() : nullptr;
+    const auto* row = catalog ? catalog->row(segmentId) : nullptr;
+    // Everything but a catalog surface still to be downloaded is answered, or refused, now.
+    if (!state || !panel || panel->selectionLocked() || !row || !row->fromCatalog() ||
+        catalog->session()->hosted(row->source))
+        return activateSegment(params);
+    const auto current = catalog->session()->currentObject(row->source, segmentId);
+    if (!current || current->geometryRevision)
+        return activateSegment(params);
+
+    const std::string previous = state->activeSurfaceId();
+    const int token = beginDeferred(kSurfaceFetchTimeoutMs, "surface download");
+    vc3d::store::background<bool>(this,
+        [session = catalog->session(), source = row->source, segmentId]() {
+            session->ensureGeometry(source, segmentId);
+            return true;
+        },
+        [this, token, params, segmentId, previous, source = row->source](vc3d::store::Outcome<bool> fetched) {
+            // Timed out, or the caller disconnected: nobody asked for this selection any more.
+            if (!_pendingDeferred.contains(token)) return;
+            const ScopedLineAnnotationDialogSuppression suppressDialogs(
+                _window ? _window->_lineAnnotationController.get() : nullptr);
+            try {
+                QString detail = fetched.error;
+                if (detail.isEmpty()) {
+                    const auto* now = _window && _window->_surfaceCatalog
+                        ? _window->_surfaceCatalog->row(segmentId) : nullptr;
+                    const std::string active = _window && _window->_state
+                        ? _window->_state->activeSurfaceId() : std::string();
+                    if (!now || now->source != source)
+                        detail = QStringLiteral("the project or its surfaces changed while the surface was downloaded");
+                    else if (active != previous && active != segmentId)
+                        detail = QStringLiteral("the surface was downloaded, but another one was activated meanwhile");
+                }
+                if (!detail.isEmpty()) {
+                    QJsonObject data;
+                    data["detail"] = detail;
+                    throw AgentBridgeError{-32005, "Segment could not be activated", data};
+                }
+                completeDeferredResult(token, activateSegment(params));
+            } catch (const AgentBridgeError& e) {
+                completeDeferredError(token, e.code, e.message, e.data);
+            } catch (const std::exception& e) {
+                QJsonObject data;
+                data["detail"] = QString::fromUtf8(e.what());
+                completeDeferredError(token, -32010, "Internal error", data);
+            }
+        });
+    throw AgentBridgeDeferred{};
+}
+
+
+QJsonObject AgentBridgeServer::activateSegment(const QJsonValue& params)
 {
     CState* state = _window ? _window->_state : nullptr;
     if (!state)

@@ -256,9 +256,9 @@ consent for unrelated prompts. Bridge calls use dialog-free application cores:
   and UI-synchronization behavior for both callers.
 
 Bridge handlers suppress line-annotation error dialogs for the duration of
-dispatch. Other reusable cores take explicit non-interactive options or
-optional status/error sinks. A bridge handler must never call `exec()` on a
-dialog.
+dispatch, and again while a deferred activation completes. Other reusable cores
+take explicit non-interactive options or optional status/error sinks. A bridge
+handler must never call `exec()` on a dialog.
 
 ## Domain semantics
 
@@ -330,7 +330,11 @@ surface's store UUID. Methods on segments need an open project and volume (-3200
   report the same fields.
 - `segments.activate` validates before changing selection. Activating the
   current segment is a no-op success. A catalog surface whose geometry is still
-  remote is fetched first (the call blocks while it downloads).
+  remote is downloaded first: a deferred response, completed within 15 minutes,
+  while other calls are served. A second remote surface requested on the same
+  connection meanwhile is refused with -32004. If another surface was activated
+  meanwhile, that selection is kept and the call fails with -32005; the
+  downloaded geometry stays in the store.
 - Catalog surfaces are edited, renamed, tagged and deleted in place like any
   other; delete, rename and `tags.set` fail with -32009 only on a read-only store.
 - `segments.review` derives review status from the record tags, with optional

@@ -11,14 +11,19 @@ place) runs against a real store. Two VC3D clients then share a copy of it
 through vc_object_server (--object-server, default: beside --vc3d).
 """
 import argparse
+from concurrent.futures import ThreadPoolExecutor
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
 import re
 import shutil
+import socket
 import sqlite3
+import struct
 import subprocess
 import tempfile
+import threading
 import time
 import uuid as uuidlib
 
@@ -162,6 +167,7 @@ def main():
         finally:
             client.close()
             process.terminate()
+        remote_activation(root, database, user_surface, launch)
         process, client, fibers = launch(2)
         try:
             assert len([fiber for fiber in fibers if tag in fiber['tags']]) == 1
@@ -250,6 +256,123 @@ def surfaces(client, database, user_surface, catalog_surface):
     assert rows[catalog_surface]['catalog'], rows[catalog_surface]
     print('Surfaces: list, activate, tags, rename, review and crop edit the project; a catalog surface '
           'is edited in place', flush=True)
+
+
+def float_tiff(plane):
+    """`plane` as an uncompressed float32 TIFF."""
+    data = plane.astype('<f4').tobytes()
+    rows, cols = plane.shape
+    tags = [(256, 4, cols), (257, 4, rows), (258, 3, 32), (259, 3, 1), (262, 3, 1), (273, 4, 8), (277, 3, 1),
+            (278, 4, rows), (279, 4, len(data)), (339, 3, 3)]
+    return (struct.pack('<2sHI', b'II', 42, 8 + len(data)) + data + struct.pack('<H', len(tags)) +
+            b''.join(struct.pack('<HHII', tag, kind, 1, value) for tag, kind, value in tags) + struct.pack('<I', 0))
+
+
+def remote_activation(root, database, user_surface, launch):
+    """A catalog surface still on its server is downloaded by segments.activate without blocking VC3D."""
+    rows, cols = np.mgrid[:3, :3]
+    files = {'x.tif': float_tiff(cols * 2.0 + 4), 'y.tif': float_tiff(rows * 2.0 + 4),
+             'z.tif': float_tiff(np.full(rows.shape, 8.0)),
+             'meta.json': json.dumps(dict(format='tifxyz', type='seg', uuid='remote', scale=[1, 1])).encode()}
+    names = ('first', 'second', 'abandoned', 'missing')
+    asked = {name: threading.Event() for name in names}  # the download started
+    ready = {name: threading.Event() for name in names}  # it may continue
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            _, name, file = self.path.split('/')
+            asked[name].set()
+            ready[name].wait(60)
+            body = files.get(file) if name != 'missing' else None
+            self.send_response(200 if body else 404)
+            self.send_header('Content-Length', str(len(body or b'')))
+            self.end_headers()
+            self.wfile.write(body or b'')
+
+        def log_message(self, *_):
+            pass
+
+    server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    copy = root / 'remote.vcobj'
+    with sqlite3.connect(database) as source, sqlite3.connect(copy) as target:
+        source.backup(target)
+    with ObjectStore.open(str(copy), author='bridge-fixture') as store:
+        ids = {name: store.upsert_object(dict(kind='surface', name=name, meta=dict(
+            coordinates=dict(volume_uuid='vol1', scale_factor=1),
+            catalog=dict(sample='smp', segment=name, url=f'http://127.0.0.1:{server.server_port}/{name}'))))
+            for name in names}
+    process, client, _ = launch('remote', store=copy)
+    others = []
+
+    def connect():
+        others.append(BridgeClient(client.sock_path))
+        return others[-1]
+
+    def activate(connection, name):
+        return connection.call('segments.activate', {'segmentId': ids[name]}, timeout=120)[0]
+
+    def active():
+        return (client.call('state.get', timeout=10)[0]['activeSurface'] or {}).get('id')
+
+    def refused(call):
+        try:
+            result = call()
+        except BridgeError as error:
+            return error
+        raise AssertionError(result)
+
+    try:
+        listed_surfaces(client, set(ids.values()))
+        agent = connect()
+        with ThreadPoolExecutor() as pool:
+            first = pool.submit(activate, agent, 'first')
+            assert asked['first'].wait(30)
+            assert active() is None and not first.done(), 'VC3D must answer other calls during the download'
+            ready['first'].set()
+            result = first.result(60)
+            assert result['activated'] and result['segment']['id'] == ids['first'], result
+            assert not result['alreadyActive'] and active() == ids['first']
+
+            # Another surface activated meanwhile stays active; the downloaded one then opens at once.
+            second = pool.submit(activate, agent, 'second')
+            assert asked['second'].wait(30)
+            client.call('segments.activate', {'segmentId': user_surface}, timeout=30)
+            ready['second'].set()
+            error = refused(lambda: second.result(60))
+            assert error.code == -32005 and 'activated meanwhile' in error.data['detail'], error.data
+            assert active() == user_surface
+            assert activate(agent, 'second')['activated'] and active() == ids['second']
+
+            # A caller that left no longer changes the selection.
+            leaving = connect()
+            pool.submit(leaving.call, 'segments.activate', {'segmentId': ids['abandoned']}, 5)
+            assert asked['abandoned'].wait(30)
+            leaving.sock.shutdown(socket.SHUT_RDWR)
+            ready['abandoned'].set()
+            deadline = time.monotonic() + 30
+            while True:
+                with ObjectStore.open(str(copy), read_only=True) as store:
+                    if store.current_geometry(ids['abandoned']):
+                        break
+                assert time.monotonic() < deadline, 'the download continues without its caller'
+                time.sleep(.1)
+            time.sleep(.5)
+            assert active() == ids['second']
+
+            ready['missing'].set()
+            error = refused(lambda: activate(agent, 'missing'))
+            assert error.code == -32005 and 'missing' in error.data['detail'], error.data
+            assert active() == ids['second']
+    finally:
+        for event in ready.values():
+            event.set()
+        for connection in (*others, client):
+            connection.close()
+        process.terminate()
+        server.shutdown()
+    print('Remote surfaces: segments.activate downloads without blocking other calls, keeps a later selection, '
+          'ignores a caller that left and reports a failed download', flush=True)
 
 
 def run_job(client, method, params, timeout=120):

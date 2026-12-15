@@ -60,6 +60,7 @@
 #include "vc/ui/VCCollection.hpp"
 
 #include "agent_bridge/AgentBridgeCommandError.hpp"
+#include "agent_bridge/AgentBridgeDialogSuppression.hpp"
 #include "agent_bridge/AgentBridgeInternal.hpp"
 
 
@@ -68,29 +69,6 @@ namespace {
 // precedes a newline). One oversized client is reported + dropped without
 // affecting the others.
 constexpr int kMaxLineBytes = 1 * 1024 * 1024;  // 1 MiB
-
-class ScopedLineAnnotationDialogSuppression {
-public:
-    explicit ScopedLineAnnotationDialogSuppression(LineAnnotationController* controller)
-        : _controller(controller),
-          _wasSuppressed(controller && controller->errorDialogsSuppressed())
-    {
-        if (_controller) {
-            _controller->setErrorDialogsSuppressed(true);
-        }
-    }
-
-    ~ScopedLineAnnotationDialogSuppression()
-    {
-        if (_controller) {
-            _controller->setErrorDialogsSuppressed(_wasSuppressed);
-        }
-    }
-
-private:
-    LineAnnotationController* _controller;
-    bool _wasSuppressed;
-};
 
 }  // namespace
 

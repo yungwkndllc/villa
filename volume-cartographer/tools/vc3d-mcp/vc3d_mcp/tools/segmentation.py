@@ -9,6 +9,10 @@ from mcp.server.fastmcp import Context
 from ..core import mcp, _call, _wait_for_job, _strip_none
 
 
+# Above the bridge's own 15-minute limit on downloading a remote surface.
+ACTIVATE_TIMEOUT_S = 910.0
+
+
 class Point3D(TypedDict):
     x: float
     y: float
@@ -35,9 +39,13 @@ async def vc3d_activate_segment(segment_id: str) -> dict[str, Any]:
     vc3d_grow_segment and after any segment switch.
 
     segment_id: a surface UUID as returned by vc3d_list_segments. A catalog
-    surface whose geometry is still remote is downloaded first (the call blocks
-    meanwhile)."""
-    return await _call("segments.activate", {"segmentId": segment_id})
+    surface whose geometry is still remote is downloaded first, which can take
+    minutes on a slow connection; other tools work meanwhile. Wait for one
+    download before activating another remote surface (-32004 otherwise). If a
+    different surface is activated meanwhile, it stays active and this call
+    fails with -32005; retrying is then fast."""
+    return await _call(
+        "segments.activate", {"segmentId": segment_id}, timeout=ACTIVATE_TIMEOUT_S)
 
 
 @mcp.tool()
