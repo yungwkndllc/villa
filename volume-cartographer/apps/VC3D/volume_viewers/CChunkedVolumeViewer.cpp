@@ -18,6 +18,7 @@
 #include "vc/core/util/Geometry.hpp"
 #include "vc/core/util/Logging.hpp"
 #include "vc/core/util/Surface.hpp"
+#include "vc/core/util/SurfaceQuerySet.hpp"
 #include "vc/ui/VCCollection.hpp"
 
 #include <QCoreApplication>
@@ -713,6 +714,7 @@ void CChunkedVolumeViewer::invalidateVis()
     _geometryDirty = true;
     ++_surfaceGeometryEpoch;
     ++_surfaceEditEpoch;
+    _projectionIndex.reset();
     _gridSurface.reset();
     if (auto* quad = dynamic_cast<QuadSurface*>(currentSurface()))
         quad->dropPointSurface();
@@ -792,6 +794,7 @@ void CChunkedVolumeViewer::onSurfaceChangedImpl(const std::string& name, const s
     }
 
     _surfWeak = surf;
+    _projectionIndex.reset();
     // The edit paths below can return without submitting a render, so they never
     // reach syncCameraTransform(); refresh the plane's frame here instead.
     updateCoordinateFrame();
@@ -3302,25 +3305,68 @@ CChunkedVolumeViewer::projectVolumePoint(const cv::Vec3f& volPoint,
         const auto hit = _viewerManager ? _viewerManager->locate(*quad, volPoint, tolerance) : std::nullopt;
         if (!hit)
             return std::nullopt;
-        const cv::Vec3f ptr = hit->ptr;
-        const float dist = hit->distance;
-        // Gate on the signed offset along the surface normal so only the
-        // depth band the view actually displays accepts the point.
-        float w = _zOff;
-        float distance = dist;
-        const cv::Vec2d grid = quad->surfaceToGrid({double(ptr[0]) / quad->scale()[0], double(ptr[1]) / quad->scale()[1]});
-        cv::Vec3f position, normal;
-        framePointAt(*quad, float(grid[0]), float(grid[1]), position.val, normal.val);
-        if (std::isfinite(position[0]) && std::isfinite(normal[0])) {
-            w = (volPoint - position).dot(normal) / normal.dot(normal);
-            if (w < depthLo - depthTolerance || w > depthHi + depthTolerance)
-                return std::nullopt;
-            distance = float(cv::norm(volPoint - (position + normal * std::clamp(w, depthLo, depthHi))));
-        }
-        const cv::Vec3f loc = quad->loc(ptr);
-        return SurfaceProjection{loc[0], loc[1], w, true, distance};
+        return projectionOnQuad(*quad, volPoint, hit->ptr, hit->distance, depthLo, depthHi, depthTolerance);
     }
     return std::nullopt;
+}
+
+std::optional<SurfaceProjection>
+CChunkedVolumeViewer::projectionOnQuad(QuadSurface& quad, const cv::Vec3f& volPoint,
+                                       const cv::Vec3f& ptr, float surfaceDistance,
+                                       float depthLo, float depthHi, float depthTolerance) const
+{
+    // Gate on the signed offset along the surface normal so only the
+    // depth band the view actually displays accepts the point.
+    float w = _zOff;
+    float distance = surfaceDistance;
+    const cv::Vec2d grid = quad.surfaceToGrid({double(ptr[0]) / quad.scale()[0], double(ptr[1]) / quad.scale()[1]});
+    cv::Vec3f position, normal;
+    framePointAt(quad, float(grid[0]), float(grid[1]), position.val, normal.val);
+    if (std::isfinite(position[0]) && std::isfinite(normal[0])) {
+        w = (volPoint - position).dot(normal) / normal.dot(normal);
+        if (w < depthLo - depthTolerance || w > depthHi + depthTolerance)
+            return std::nullopt;
+        distance = float(cv::norm(volPoint - (position + normal * std::clamp(w, depthLo, depthHi))));
+    }
+    const cv::Vec3f loc = quad.loc(ptr);
+    return SurfaceProjection{loc[0], loc[1], w, true, distance};
+}
+
+std::vector<std::optional<SurfaceProjection>>
+CChunkedVolumeViewer::projectVolumePoints(const std::vector<cv::Vec3f>& volPoints,
+                                          float depthTolerance) const
+{
+    const auto surf = std::dynamic_pointer_cast<QuadSurface>(_surfWeak.lock());
+    if (!surf || !_viewerManager)
+        return VolumeViewerBase::projectVolumePoints(volPoints, depthTolerance);
+    std::vector<std::optional<SurfaceProjection>> result(volPoints.size());
+    if (volPoints.empty())
+        return result;
+    float depthLo = 0.0f;
+    float depthHi = 0.0f;
+    quadProjectDepthBand(depthLo, depthHi);
+    const float tolerance = depthTolerance + std::max(std::abs(depthLo), std::abs(depthHi));
+    if (!std::isfinite(tolerance) || tolerance < 0.0f)
+        return result;
+    // Building the index reads the whole surface, far more than a query: keep
+    // it for the surface state that surfaceProjectionContext() names.
+    if (!_projectionIndex || _projectionIndexSurface.lock() != surf ||
+        _projectionIndexEpoch != _surfaceEditEpoch) {
+        auto index = std::make_unique<SurfaceQuerySet>();
+        // A borrowed identity: the index copies the geometry and must not keep the surface alive.
+        index->rebuild({SurfaceQuerySet::SurfacePtr(surf.get(), [](QuadSurface*) {})});
+        _projectionIndex = std::move(index);
+        _projectionIndexSurface = surf;
+        _projectionIndexEpoch = _surfaceEditEpoch;
+    }
+    for (std::size_t i = 0; i < volPoints.size(); ++i) {
+        const cv::Vec3f& point = volPoints[i];
+        if (!std::isfinite(point[0]) || !std::isfinite(point[1]) || !std::isfinite(point[2]))
+            continue;
+        if (const auto hit = _projectionIndex->locate({point, tolerance, {}}))
+            result[i] = projectionOnQuad(*surf, point, hit->ptr, hit->distance, depthLo, depthHi, depthTolerance);
+    }
+    return result;
 }
 
 QPointF CChunkedVolumeViewer::surfaceProjectionToScene(

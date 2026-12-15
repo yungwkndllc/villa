@@ -709,13 +709,13 @@ ViewerOverlayControllerBase::filterPointsNearViewerSurfaceCached(
         entry.sourceIndices.reserve(points.size());
         entry.opacities.reserve(points.size());
 
+        const auto projections = viewer->projectVolumePoints(points, std::max(tolerance, 0.0f));
         for (std::size_t index = 0; index < points.size(); ++index) {
             const cv::Vec3f& point = points[index];
             // A point that does not project maps to a NaN scene position,
             // which never satisfies the viewport test the warm path applies
             // below -- so dropping it here is equivalent, not a new filter.
-            const auto projection =
-                viewer->projectVolumePoint(point, std::max(tolerance, 0.0f));
+            const auto& projection = projections[index];
             if (!projection) {
                 continue;
             }

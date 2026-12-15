@@ -56,6 +56,12 @@ public:
         ++projectionCalls_;
         return SurfaceProjection{point[0], point[1], 0.0f, false};
     }
+    std::vector<std::optional<SurfaceProjection>> projectVolumePoints(
+        const std::vector<cv::Vec3f>& points, float tolerance) const override
+    {
+        ++projectionBatches_;
+        return VolumeViewerBase::projectVolumePoints(points, tolerance);
+    }
     QPointF surfaceProjectionToScene(const SurfaceProjection& projection) const override
     {
         return surfaceCoordsToScene(projection.u, projection.v);
@@ -77,6 +83,7 @@ public:
     // Test hooks: how many times the expensive half of the mapping ran, and a
     // way to invalidate it the way a patch-index rebuild would.
     int projectionCalls() const { return projectionCalls_; }
+    int projectionBatches() const { return projectionBatches_; }
     void resetProjectionCalls() { projectionCalls_ = 0; }
     void bumpProjectionGeneration() { ++projectionGeneration_; }
     // Displayed signed-depth band (normal offset / composite slab).
@@ -226,6 +233,7 @@ private:
     std::optional<vc::PointRef> highlightedPoint_;
     std::optional<vc::PointRef> selectedPoint_;
     mutable int projectionCalls_{0};
+    mutable int projectionBatches_{0};
     std::uint64_t projectionGeneration_{0};
     std::set<std::string> intersects_;
     float depthLo_{0.0f};
@@ -349,6 +357,8 @@ private slots:
         const auto first = controller.filterPointsNearViewerSurfaceCached(
             &viewer, 7, 1, points, 4.0f, nullptr);
         const int coldCalls = viewer.projectionCalls();
+        // One request for all points: on a surface each request may index the whole surface.
+        QCOMPARE(viewer.projectionBatches(), 1);
         QCOMPARE(coldCalls, static_cast<int>(points.size()));
         QVERIFY(!first.scenePoints.empty());
 

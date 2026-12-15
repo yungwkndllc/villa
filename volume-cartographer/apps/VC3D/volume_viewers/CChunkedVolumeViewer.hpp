@@ -47,6 +47,7 @@ struct POI;
 class PlaneSurface;
 class Surface;
 class QuadSurface;
+class SurfaceQuerySet;
 class ViewerManager;
 class ViewerStatsBar;
 class VCCollection;
@@ -192,6 +193,8 @@ public:
 
     std::optional<SurfaceProjection> projectVolumePoint(
         const cv::Vec3f& volPoint, float depthTolerance) const override;
+    std::vector<std::optional<SurfaceProjection>> projectVolumePoints(
+        const std::vector<cv::Vec3f>& volPoints, float depthTolerance) const override;
     QPointF surfaceProjectionToScene(const SurfaceProjection& projection) const override;
     SurfaceProjectionContext surfaceProjectionContext() const override;
     QPointF volumeToScene(const cv::Vec3f& volPoint) override;
@@ -344,6 +347,10 @@ private:
     // Signed depth band along the surface normal that the view currently
     // displays; gates which volume points project onto a quad surface.
     void quadProjectDepthBand(float& depthLo, float& depthHi) const;
+    // The projection of `volPoint` whose nearest surface position is `ptr`, `surfaceDistance` away.
+    std::optional<SurfaceProjection> projectionOnQuad(
+        QuadSurface& quad, const cv::Vec3f& volPoint, const cv::Vec3f& ptr, float surfaceDistance,
+        float depthLo, float depthHi, float depthTolerance) const;
     struct PendingRenderJob {
         std::uint64_t requestId = 0;
         int fbW = 0;
@@ -521,6 +528,10 @@ private:
     std::uint64_t _loadedDataEpoch = 0;
     std::uint64_t _surfaceGeometryEpoch = 0;
     std::uint64_t _surfaceEditEpoch = 0;
+    // projectVolumePoints()' index of the surface at _projectionIndexEpoch.
+    mutable std::unique_ptr<SurfaceQuerySet> _projectionIndex;
+    mutable std::weak_ptr<QuadSurface> _projectionIndexSurface;
+    mutable std::uint64_t _projectionIndexEpoch = 0;
     std::uint64_t _renderSerial = 0;
     // The shown QuadSurface's vertex grid for vcr::grid; dropped on every edit.
     std::shared_ptr<const vcr::grid::Surface> _gridSurface;

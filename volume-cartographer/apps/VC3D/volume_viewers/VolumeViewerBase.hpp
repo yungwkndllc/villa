@@ -56,6 +56,18 @@ public:
     // displayed depth band.
     virtual std::optional<SurfaceProjection> projectVolumePoint(
         const cv::Vec3f& vol_point, float depthTolerance) const = 0;
+    // projectVolumePoint() of each point, for overlays that cache the answers
+    // under surfaceProjectionContext(): a viewer may search the surface as it
+    // was when that context last changed.
+    virtual std::vector<std::optional<SurfaceProjection>> projectVolumePoints(
+        const std::vector<cv::Vec3f>& vol_points, float depthTolerance) const
+    {
+        std::vector<std::optional<SurfaceProjection>> result;
+        result.reserve(vol_points.size());
+        for (const auto& point : vol_points)
+            result.push_back(projectVolumePoint(point, depthTolerance));
+        return result;
+    }
     virtual QPointF surfaceProjectionToScene(const SurfaceProjection& projection) const = 0;
     virtual SurfaceProjectionContext surfaceProjectionContext() const = 0;
 
