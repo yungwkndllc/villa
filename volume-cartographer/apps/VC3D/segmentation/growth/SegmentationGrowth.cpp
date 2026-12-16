@@ -7,6 +7,7 @@
 #include <limits>
 #include <optional>
 #include <system_error>
+#include <thread>
 
 #include <nlohmann/json.hpp>
 #include <opencv2/core.hpp>
@@ -236,6 +237,11 @@ TracerGrowthResult runTracerGrowth(const SegmentationGrowthRequest& request,
         std::optional<ScopedOmpThreadLimit> regularTracerOmpLimit;
         if (request.method == SegmentationGrowthMethod::Tracer && !request.inpaintOnly) {
             regularTracerOmpLimit.emplace(1);
+            // The solves that do not affect each other still run together: the
+            // result is the single-threaded one. Growth has at most a chain per
+            // side, so more threads would not help.
+            const int cores = static_cast<int>(std::thread::hardware_concurrency());
+            params["ordered_solve_threads"] = std::clamp(cores - 1, 1, 4);
             qCInfo(lcSegGrowth) << "  regular tracer OpenMP threads forced to 1";
         }
 

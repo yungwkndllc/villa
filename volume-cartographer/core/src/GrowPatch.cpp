@@ -3,6 +3,7 @@
 #include <utility>
 #include "vc/tracer/SheetGrowth.hpp"
 #include "GrowPatchStraightLoss.hpp"
+#include "vc/core/util/OrderedConflictSchedule.hpp"
 #include <opencv2/core.hpp>
 #include <opencv2/imgproc.hpp>
 
@@ -3540,6 +3541,30 @@ static QuadSurface *tracer_body(vcr::Array& volume, float scale, cv::Vec3f origi
 
     std::cout << "lets start fringe: " << fringe.size() << std::endl;
 
+    // The growth solves of a single-threaded run on this many threads, with the same result (run_in_conflict_order).
+    // Not with the sheet lock: its solves also share the surface normals, and may be undone.
+    const int ordered_solve_threads = omp_get_max_threads() == 1 && !loss_settings.merger_lock.enable
+        ? params.value("ordered_solve_threads", 1) : 1;
+    // Whether every candidate will be solved. One that is passed over takes no perturbation, so those after it would take
+    // other ones. The margin to the limits is more than a solve moves a point.
+    const auto every_candidate_is_solved = [&](const std::vector<cv::Vec2i>& points) {
+        const double margin = 4.0 * step;
+        const auto inside = [margin](double v, double low, double high) { return v - margin >= low && v + margin <= high; };
+        for (const auto& p : points) {
+            if (trace_params.state(p) & (STATE_LOC_VALID | STATE_COORD_VALID)) return false;
+            for (int oy = std::max(p[0]-1, 0); oy <= std::min(p[0]+1, trace_params.dpoints.rows-1); ++oy)
+                for (int ox = std::max(p[1]-1, 0); ox <= std::min(p[1]+1, trace_params.dpoints.cols-1); ++ox)
+                    if (trace_params.state(oy, ox) & STATE_LOC_VALID) {
+                        const cv::Vec3d& v = trace_params.dpoints(oy, ox);
+                        if (!inside(v[2], loss_settings.z_min, loss_settings.z_max) ||
+                            !inside(v[1], loss_settings.y_min, loss_settings.y_max) ||
+                            !inside(v[0], loss_settings.x_min, loss_settings.x_max))
+                            return false;
+                    }
+        }
+        return true;
+    };
+
     while (!fringe.empty()) {
         bool global_opt = generation <= 10 && !resume_surf;
 
@@ -3715,25 +3740,14 @@ static QuadSurface *tracer_body(vcr::Array& volume, float scale, cv::Vec3f origi
             // considering two points that are too close to each other...
             // Two solves run together only when neither reads a vertex the other moves (a loss reads up to two cells away).
             const LocalSolveConflicts solve_conflicts(local_opt_r);
-            OmpThreadPointCol cands_threadcol([&solve_conflicts](const cv::Vec2i &a, const cv::Vec2i &b) { return solve_conflicts(a, b); }, cands);
             std::exception_ptr ct_read_error;
             std::atomic<bool> ct_read_failed{false};
 
-            // ...then start iterating over candidates in parallel using the above to yield points
-            #pragma omp parallel
-            {
-                //             int idx = rand() % cands.size();
-                while (true) {
+            // Solves the candidate p; false when it does not join the patch. perturbation(m) offsets its start by at most m.
+            const auto solve_candidate = [&](const cv::Vec2i& p, const auto& perturbation) {
                     int r = 1;
-                    double phys_fail_th = 0.1;
-                    if (ct_read_failed.load(std::memory_order_relaxed))
-                        break;
-                    cv::Vec2i p = cands_threadcol.next();
-                    if (p[0] == -1)
-                        break;
-
                     if (trace_params.state(p) & (STATE_LOC_VALID | STATE_COORD_VALID))
-                        continue;
+                        return false;
 
                     // p is now a 2D point we consider adding to the patch; find the best 3D point to map it to
 
@@ -3774,7 +3788,7 @@ static QuadSurface *tracer_body(vcr::Array& volume, float scale, cv::Vec3f origi
                     if (avg[2] < loss_settings.z_min || avg[2] > loss_settings.z_max ||
                         avg[1] < loss_settings.y_min || avg[1] > loss_settings.y_max ||
                         avg[0] < loss_settings.x_min || avg[0] > loss_settings.x_max)
-                        continue;
+                        return false;
 
 
 
@@ -3842,8 +3856,8 @@ static QuadSurface *tracer_body(vcr::Array& volume, float scale, cv::Vec3f origi
                     }
 
                     cv::Vec3d init = has_extrap
-                        ? (p_extrap + random_perturbation(0.02))
-                        : (trace_params.dpoints(best_l) + random_perturbation());
+                        ? (p_extrap + perturbation(0.02))
+                        : (trace_params.dpoints(best_l) + perturbation(0.05));
                     trace_params.dpoints(p) = init;
 
                     ceres::Problem problem;
@@ -3928,7 +3942,7 @@ static QuadSurface *tracer_body(vcr::Array& volume, float scale, cv::Vec3f origi
                                         ct_read_error = std::current_exception();
                                 }
                                 ct_read_failed = true;
-                                break;
+                                return false;
                             }
                             double i_end = std::min(static_cast<double>(vals[0]), static_cast<double>(vals[kSamples - 1]));
                             double i_mid_min = std::numeric_limits<double>::max();
@@ -3956,23 +3970,49 @@ static QuadSurface *tracer_body(vcr::Array& volume, float scale, cv::Vec3f origi
                             trace_params.dpoints(p) = cv::Vec3d(-1.0, -1.0, -1.0);
                             if (reject_ct) ml_rejected_ct_gap.fetch_add(1, std::memory_order_relaxed);
                             else ml_rejected_normal_jump.fetch_add(1, std::memory_order_relaxed);
-                            continue;
+                            return false;
                         }
                     }
 
                     generations(p) = generation;
+                    return true;
+            };
+            const auto accept_candidate = [&](const cv::Vec2i& p) {
+                succ++;
+                succ_gen++;
+                if (!used_area.contains(cv::Point(p[1],p[0]))) {
+                    used_area = used_area | cv::Rect(p[1],p[0],1,1);
+                }
+
+                fringe.push_back(p);
+                succ_gen_ps.push_back(p);
+            };
+
+            if (ordered_solve_threads > 1 && every_candidate_is_solved(cands)) {
+                // Every candidate is solved, so each takes the perturbation it would in turn.
+                std::vector<cv::Vec3d> perturbations(cands.size());
+                for (auto& perturbation : perturbations) perturbation = random_perturbation();
+                std::vector<char> solved(cands.size(), 0);
+                run_in_conflict_order(cands, solve_conflicts.reach(), solve_conflicts, ordered_solve_threads, [&](std::size_t i) {
+                    omp_set_num_threads(1);  // the solver's own, on the threads this starts
+                    solved[i] = solve_candidate(cands[i], [&](double) { return perturbations[i]; });
+                });
+                for (std::size_t i = 0; i < cands.size(); ++i)
+                    if (solved[i]) accept_candidate(cands[i]);
+            } else {
+                OmpThreadPointCol cands_threadcol([&solve_conflicts](const cv::Vec2i &a, const cv::Vec2i &b) { return solve_conflicts(a, b); }, cands);
+
+                // ...then start iterating over candidates in parallel using the above to yield points
+                #pragma omp parallel
+                while (!ct_read_failed.load(std::memory_order_relaxed)) {
+                    cv::Vec2i p = cands_threadcol.next();
+                    if (p[0] == -1)
+                        break;
+                    if (!solve_candidate(p, [](double max_abs_offset) { return random_perturbation(max_abs_offset); }))
+                        continue;
 
                     #pragma omp critical
-                    {
-                        succ++;
-                        succ_gen++;
-                        if (!used_area.contains(cv::Point(p[1],p[0]))) {
-                            used_area = used_area | cv::Rect(p[1],p[0],1,1);
-                        }
-
-                        fringe.push_back(p);
-                        succ_gen_ps.push_back(p);
-                    }
+                    accept_candidate(p);
                 }  // end parallel iteration over cands
             }
             if (ct_read_error)
@@ -4005,22 +4045,25 @@ static QuadSurface *tracer_body(vcr::Array& volume, float scale, cv::Vec3f origi
                 if (p[0] % 4 == 0 && p[1] % 4 == 0)
                     opt_local.push_back(p);
 
-            int done = 0;
-
             if (!opt_local.empty()) {
-                OmpThreadPointCol opt_local_threadcol(LocalSolveConflicts(8), opt_local);
+                const LocalSolveConflicts opt_conflicts(8);
+                if (ordered_solve_threads > 1) {
+                    run_in_conflict_order(opt_local, opt_conflicts.reach(), opt_conflicts, ordered_solve_threads, [&](std::size_t i) {
+                        omp_set_num_threads(1);
+                        local_optimization(8, opt_local[i], trace_params, trace_data, gen_loss, true, false);
+                    });
+                } else {
+                    OmpThreadPointCol opt_local_threadcol(opt_conflicts, opt_local);
 
 #pragma omp parallel
-                while (true)
-                {
-                    cv::Vec2i p = opt_local_threadcol.next();
-                    if (p[0] == -1)
-                        break;
+                    while (true)
+                    {
+                        cv::Vec2i p = opt_local_threadcol.next();
+                        if (p[0] == -1)
+                            break;
 
-                    local_optimization(8, p, trace_params, trace_data, gen_loss, true, false);
-
-#pragma omp atomic
-                    done++;
+                        local_optimization(8, p, trace_params, trace_data, gen_loss, true, false);
+                    }
                 }
             }
         }

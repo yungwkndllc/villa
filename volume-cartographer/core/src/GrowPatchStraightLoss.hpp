@@ -56,6 +56,8 @@ public:
         return std::abs(dy) <= span_ && std::abs(dx) <= half_width_[dy + span_];
     }
     int radius() const { return radius_; }
+    // No two solves further apart than this along an axis conflict.
+    int reach() const { return span_; }
 
 private:
     int radius_, span_;
