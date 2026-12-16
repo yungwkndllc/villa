@@ -737,6 +737,11 @@ TEST_CASE("Open-data Lasagna attaches only its scan, opened at a working level i
     const auto view = vc::project::catalogVolumeView(&catalog, "http://127.0.0.1:9/source.zarr#vc-base-scale=2");
     REQUIRE(view);
     CHECK((view->volumeId == "high-resolution" && view->level == 2 && view->source));
+    // A dataset listed as a folder holds its channels' stores; its own location and a namesake's are not inside it.
+    const auto dataset = volume.artifacts.back().url();
+    CHECK(vc::project::insideCatalogDataset(catalog, dataset + "/a_nx.ome.zarr"));
+    CHECK_FALSE(vc::project::insideCatalogDataset(catalog, dataset));
+    CHECK_FALSE(vc::project::insideCatalogDataset(catalog, dataset + "-2/a_nx.ome.zarr"));
     // Attaching the sample again keeps the one entry.
     CHECK(attachOpenDataSampleVolumes(*pkg, sample).attachedVolumeEntries == 0);
     CHECK(pkg->volumeEntries().size() == 1);

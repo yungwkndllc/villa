@@ -187,11 +187,13 @@ bool VolumeAttachmentController::start(
                         request.tags.begin(), request.tags.end(),
                         vc::project::kAnonymousRemoteAuthTag) !=
                         request.tags.end();
+                    const auto catalog = vcr::catalog::cachedManifest(
+                        vcr::catalog::catalogCacheFile(std::string(vcr::catalog::kDefaultManifestUrl)));
                     result.volume = Volume::NewFromUrl(
                         location,
-                        vc::project::catalogVolumeMetadata(
-                            vcr::catalog::cachedManifest(vcr::catalog::catalogCacheFile(std::string(vcr::catalog::kDefaultManifestUrl))).get(), location),
-                        !anonymous);
+                        vc::project::catalogVolumeMetadata(catalog.get(), location),
+                        !anonymous,
+                        catalog.get());
                 } else {
                     result.volume = Volume::New(std::filesystem::path(location), nlohmann::json::object());
                 }

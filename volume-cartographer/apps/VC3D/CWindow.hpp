@@ -160,6 +160,10 @@ private:
     ViewerManager* activeWorkspaceViewerManager() const;
     void updateActiveWorkspaceViewerControls();
     void updateProjectNameLabel();
+    // Brings the cached Open Data catalog up to date, in the background, for a
+    // project that uses Open Data; later opens read it.
+    void refreshCatalog(const std::shared_ptr<VolumePkg>& project);
+    void cancelCatalogRefresh();
     // Pushes the annotation frame's voxel size to the fiber panels so their
     // lengths read in centimetres where the package can say, then refreshes
     // the status bar's fiber-length readout.
@@ -318,6 +322,7 @@ private:
 
 
     Ui_VCMainWindow ui;
+    std::shared_ptr<std::atomic<bool>> _catalogRefreshCancelled;
     bool _destroyingWindow{false};
     bool _spiralCloseGuardBypass{false};
     QTabWidget* _workspaceTabs{nullptr};

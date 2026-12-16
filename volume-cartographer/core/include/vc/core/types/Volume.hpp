@@ -14,6 +14,9 @@
 
 #include <atomic>
 
+namespace vcr::catalog {
+struct OpenDataManifest;
+}
 
 class Volume
 {
@@ -50,10 +53,14 @@ public:
     // the environment and ~/.aws when there are any and discoverAwsCredentials is
     // true; false forces anonymous requests. Remote chunks are always persisted
     // beneath the remote cache root of the process caches.
+    // The voxel size is the store's own, else the Open Data catalog's: that of
+    // `catalog` for the locations it lists, else of the cached catalog, which is
+    // refreshed first when it is old.
     static std::shared_ptr<Volume> NewFromUrl(
         const std::string& url,
         const nlohmann::json& metadata = {},
-        bool discoverAwsCredentials = true);
+        bool discoverAwsCredentials = true,
+        const vcr::catalog::OpenDataManifest* catalog = nullptr);
 
     [[nodiscard]] bool isRemote() const noexcept { return isRemote_; }
     [[nodiscard]] std::string id() const;

@@ -61,6 +61,9 @@ std::string validateSingleVolumeLocation(const std::string& location);
 // its base level); nullopt for other locations.
 std::optional<vcr::catalog::OpenDataVolumeView> catalogVolumeView(const vcr::catalog::OpenDataManifest*,
                                                                   const std::string& location);
+// Whether a remote location is a store inside a dataset the catalog lists as a
+// folder, as a Lasagna dataset's channels are.
+bool insideCatalogDataset(const vcr::catalog::OpenDataManifest&, const std::string& location);
 // The volume metadata (uuid, voxelsize, name) a catalog gives a location: the
 // catalog volume's ID at every level and the voxel size of the opened grid.
 // Empty for other locations.

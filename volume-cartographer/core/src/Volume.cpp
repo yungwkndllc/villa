@@ -10,11 +10,13 @@
 #include <sstream>
 #include <stdexcept>
 
+#include "vc/core/types/VolumePkg.hpp"
 #include "vc/core/util/LoadJson.hpp"
 #include "vc/core/util/Logging.hpp"
 #include "vc/core/util/RemoteUrl.hpp"
 #include "vc/core/util/RemoteCacheSettings.hpp"
 #include "vc/core/util/StableHash.hpp"
+#include "vc_reader/catalog.hpp"
 #include "vc_reader/zarr.hpp"
 #include "vc_reader/zarr_metadata.hpp"
 
@@ -399,7 +401,8 @@ std::shared_ptr<Volume> Volume::New(std::filesystem::path path,
 std::shared_ptr<Volume> Volume::NewFromUrl(
     const std::string& url,
     const nlohmann::json& metadata,
-    bool discoverAwsCredentials)
+    bool discoverAwsCredentials,
+    const vcr::catalog::OpenDataManifest* catalog)
 {
     const auto spec = vc::parseRemoteVolumeSpec(url);
     const std::string& remoteUrl = spec.sourceUrl;
@@ -461,11 +464,19 @@ std::shared_ptr<Volume> Volume::NewFromUrl(
     vol->metadata_["min"] = double{};
     vol->metadata_["max"] = double{};
 
-    // The store's documents and, in a public channel, the catalog, merged by vc_reader with
-    // the store winning: the voxel size comes from there whether or not a sidecar exists.
+    // The store's documents win, and in a public channel the catalog fills a missing voxel
+    // size. It is only loaded for that: its download can hold up the open for many seconds.
     std::optional<double> nativeRemoteVoxelSize;
     try {
-        const auto store = vcr::zarr::volumeMetadata(vol->sourceLocation(), openOptions);
+        auto store = vcr::zarr::storeMetadata(vol->sourceLocation(), openOptions);
+        if (!store.voxelSizeUm) {
+            const auto entry = catalog ? catalog->volumeMetadataAt(remoteUrl) : std::nullopt;
+            if (entry && entry->voxelSizeUm)
+                store.voxelSizeUm = entry->voxelSizeUm;
+            // A newer catalog says no more about a store inside a dataset this one lists.
+            else if (entry || !catalog || !vc::project::insideCatalogDataset(*catalog, remoteUrl))
+                store = vcr::zarr::volumeMetadata(vol->sourceLocation(), openOptions);
+        }
         if (const auto document = sidecarDocument(store)) {
             vol->metadata_.update(*document);
             vol->metadata_["width"] = vol->_width;

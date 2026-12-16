@@ -8,6 +8,7 @@
 #include "support/LoopbackHttpServer.hpp"
 #include "vc/core/types/Volume.hpp"
 #include <nlohmann/json.hpp>
+#include <vc_reader/catalog.hpp>
 #include <vc_reader/zarr.hpp>
 #include <vc_reader/zarr_write.hpp>
 #include <filesystem>
@@ -121,5 +122,36 @@ TEST_CASE("OpenedVolumes gives only uint8 CT a GPU reader, and a listed level th
     fs::remove(dir / "1" / ".zarray");
     OpenedVolumes opened;
     CHECK_THROWS(opened.pyramid(*volume));
+    fs::remove_all(dir);
+}
+
+TEST_CASE("A remote volume takes a missing voxel size from the caller's catalog, and its own first")
+{
+    const auto dir = fs::temp_directory_path() /
+                     ("vc-opened-volumes-catalog-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    const auto store = dir / "ct.zarr";
+    vcr::zarr::Writer::create(store / "0", {.shape = {8, 8, 8}, .chunks = {8, 8, 8}, .compressor = ""});
+    vcr::zarr::createGroup(store, nlohmann::json{{"multiscales", nlohmann::json::array({vcr::zarr::omeMultiscales({.levels = 0})})}});
+    fs::copy(store, dir / "sized.zarr", fs::copy_options::recursive);
+    std::ofstream(dir / "sized.zarr" / "meta.json") << nlohmann::json{{"voxelsize", 2.5}}.dump();
+    vc::test::LoopbackHttpServer server;
+    server.serveDirectory(dir);
+
+    vcr::catalog::OpenDataManifest catalog;
+    auto& sample = catalog.samples.emplace_back();
+    sample.id = "sample";
+    for (const std::string name : {"ct.zarr", "sized.zarr"}) {
+        auto& volume = sample.volumes.emplace_back();
+        volume.id = name;
+        volume.pixelSizeUm = 7.91;
+        auto& artifact = volume.artifacts.emplace_back();
+        artifact.type = "ome-zarr";
+        artifact.resolvedUrl = server.url() + "/" + name;
+    }
+    const auto voxelSize = [&](const std::string& name) {
+        return Volume::NewFromUrl(server.url() + "/" + name, {}, false, &catalog)->voxelSize();
+    };
+    CHECK(voxelSize("ct.zarr") == doctest::Approx(7.91));
+    CHECK(voxelSize("sized.zarr") == doctest::Approx(2.5));
     fs::remove_all(dir);
 }

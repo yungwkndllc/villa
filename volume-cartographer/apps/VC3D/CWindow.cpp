@@ -80,6 +80,7 @@
 #include <QTabBar>
 #include <QTabWidget>
 #include <QTreeWidget>
+#include <QtConcurrent/QtConcurrentRun>
 #include <QStandardItemModel>
 #include <QPushButton>
 #include <nlohmann/json.hpp>
@@ -118,6 +119,7 @@
 #include "segmentation/growth/SegmentationGrowth.hpp"
 #include "segmentation/growth/SegmentationGrower.hpp"
 #include "SurfaceCatalog.hpp"
+#include <vc_reader/catalog.hpp>
 #include "overlays/StoreSurfaceOverlayController.hpp"
 #include "SurfacePanelController.hpp"
 #include "elements/GrowOnlyLabel.hpp"
@@ -834,6 +836,7 @@ CWindow::CWindow(size_t cacheSizeGB) :
 
     _state = new CState(this, nullptr, cacheSizeGB * 1024ULL * 1024ULL * 1024ULL);
     connect(_state, &CState::vpkgChanged, this, &CWindow::updateProjectNameLabel);
+    connect(_state, &CState::vpkgChanged, this, &CWindow::refreshCatalog);
     updateProjectNameLabel();
     connect(_state, &CState::poiChanged, this, &CWindow::onFocusPOIChanged);
     connect(_state, &CState::surfaceWillBeDeleted, this, &CWindow::onSurfaceWillBeDeleted);
@@ -1641,10 +1644,44 @@ CWindow::CWindow(size_t cacheSizeGB) :
             this, &CWindow::repeatLastLasagnaAction);
 }
 
+void CWindow::refreshCatalog(const std::shared_ptr<VolumePkg>& project)
+{
+    cancelCatalogRefresh();
+    if (!project || _destroyingWindow) return;
+    const auto& volumes = project->volumeEntries();
+    if (std::none_of(volumes.begin(), volumes.end(), [](const auto& entry) {
+            return vcr::catalog::openDataS3Url(entry.location).has_value();
+        }))
+        return;
+    _catalogRefreshCancelled = std::make_shared<std::atomic<bool>>(false);
+    (void)QtConcurrent::run([cancelled = _catalogRefreshCancelled]() {
+        const std::string source(vcr::catalog::kDefaultManifestUrl);
+        const auto file = vcr::catalog::catalogCacheFile(source);
+        try {
+            vcr::catalog::CatalogLoadOptions options{file};
+            options.timeoutSeconds = 300;  // it holds nothing up; a stalled download ends sooner
+            options.cancelled = [cancelled] { return cancelled->load(); };
+            const auto loaded = vcr::catalog::loadCatalog(source, options);
+            if (!loaded.warning.empty()) Logger()->info("Open Data catalog not refreshed: {}", loaded.warning);
+            // Parsed here, not by the first reader on the GUI thread.
+            (void)vcr::catalog::cachedManifest(file);
+        } catch (const std::exception& error) {
+            Logger()->info("Open Data catalog not loaded: {}", error.what());
+        }
+    });
+}
+
+void CWindow::cancelCatalogRefresh()
+{
+    if (_catalogRefreshCancelled) _catalogRefreshCancelled->store(true);
+    _catalogRefreshCancelled.reset();
+}
+
 // Destructor
 CWindow::~CWindow()
 {
     _destroyingWindow = true;
+    cancelCatalogRefresh();
     if (qApp) {
         qApp->removeEventFilter(this);
     }
@@ -4325,6 +4362,7 @@ bool CWindow::OpenVolume(const QString& path,
     }
     std::shared_ptr<VolumePkg> package;
     QString loadError;
+    cancelCatalogRefresh();  // an open that needs a newer catalog would wait for it
     try {
         vc::project::LoadOptions options;
         options.catalog = vcr::catalog::cachedManifest(vcr::catalog::catalogCacheFile(std::string(vcr::catalog::kDefaultManifestUrl)));

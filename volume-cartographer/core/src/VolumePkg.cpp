@@ -112,7 +112,8 @@ std::shared_ptr<Volume> openRemoteVolumeEntry(
     return Volume::NewFromUrl(
         entry.location,
         vc::project::catalogVolumeMetadata(catalog, entry.location),
-        !vc::project::usesAnonymousRemoteAuth(entry));
+        !vc::project::usesAnonymousRemoteAuth(entry),
+        catalog);
 }
 
 std::vector<std::shared_ptr<Volume>> volumeViews(
@@ -330,6 +331,16 @@ std::optional<vcr::catalog::OpenDataVolumeView> catalogVolumeView(const vcr::cat
     } catch (const std::invalid_argument&) {
         return std::nullopt;
     }
+}
+
+bool insideCatalogDataset(const vcr::catalog::OpenDataManifest& catalog, const std::string& location)
+{
+    const auto url = vcr::catalog::resolveOpenDataUrl(vcr::catalog::openDataS3Url(location).value_or(location));
+    for (const auto& sample : catalog.samples)
+        for (const auto& volume : sample.volumes)
+            for (const auto& artifact : volume.artifacts)
+                if (const auto dataset = artifact.url(); !dataset.empty() && url.starts_with(dataset + "/")) return true;
+    return false;
 }
 
 nlohmann::json catalogVolumeMetadata(const vcr::catalog::OpenDataManifest* catalog, const std::string& location)
