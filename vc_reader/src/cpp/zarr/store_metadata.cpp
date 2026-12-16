@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <exception>
@@ -261,8 +262,17 @@ std::shared_ptr<const catalog::OpenDataManifest> catalogManifest(bool offline)
     const auto file = catalog::catalogCacheFile(source);
     try {
         if (!offline) {
-            static std::once_flag loaded;
-            std::call_once(loaded, [&] { (void)catalog::loadCatalog(source, {file, false, 3600, 15}); });
+            static std::mutex mutex;
+            static bool loaded = false;
+            static std::chrono::steady_clock::time_point retry{};
+            std::lock_guard lock(mutex);
+            if (!loaded && std::chrono::steady_clock::now() >= retry) try {
+                (void)catalog::loadCatalog(source, {file, false, 3600, 15});
+                loaded = true;
+            } catch (const std::exception&) {
+                // Opening many volumes waits for one failed download, not one each.
+                retry = std::chrono::steady_clock::now() + std::chrono::minutes(1);
+            }
         }
         return catalog::cachedManifest(file);
     } catch (const std::exception&) {

@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <array>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
@@ -470,6 +471,8 @@ struct CatalogLoadOptions {
     bool refresh = false;
     double maxAgeSeconds = 3600;
     double timeoutSeconds = 60;
+    // Asked as a download arrives: true ends it as a failed refresh does.
+    std::function<bool()> cancelled;
 };
 struct CatalogLoadResult {
     OpenDataManifest manifest;

@@ -139,6 +139,11 @@ int main()
             std::cout << "skipping the read-only cache directory as root\n";
         }
 
+        // A cancelled refresh is a failed one: the cached catalog is served, and the cache is unchanged.
+        loaded = loadCatalog(url, {written, true, 3600, 60, [] { return true; }});
+        require(loaded.onDisk && loaded.fromCache && !loaded.warning.empty() && names(&loaded.manifest, "Live"),
+                "a cancelled refresh serves the cache");
+
         // When the source cannot be reached, the cached catalog it falls back to is on disk.
         server.reset();
         loaded = loadCatalog(url, {written, true, 3600, 5});

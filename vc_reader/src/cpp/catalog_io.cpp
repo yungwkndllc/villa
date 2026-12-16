@@ -40,13 +40,14 @@ std::string decode(std::string body) {
     }while(status!=Z_STREAM_END);
     return output;
 }
-std::pair<std::string,HttpResponse> request(const std::string& url,const std::string& etag={},double timeout=60) {
+std::pair<std::string,HttpResponse> request(const std::string& url,const std::string& etag={},double timeout=60,const std::function<bool()>& cancelled={}) {
     if(!std::isfinite(timeout)||timeout<=0||timeout>86400)throw std::invalid_argument("catalog timeout must be in (0, 86400] seconds");
     HttpOptions options;options.request_timeout_ms=std::max(1L,long(timeout*1000));options.retries=0;
     auto& client=*httpClient(options);std::string body;
     std::vector<std::pair<std::string,std::string>> headers;
     if(!etag.empty())headers.emplace_back("If-None-Match",etag);
     const auto response=client.get_stream(url,[&]{body.clear();},[&](const char* p,size_t n){
+        if(cancelled&&cancelled())throw std::runtime_error("catalog download cancelled");
         if(n>maxBytes-body.size())throw std::runtime_error("catalog exceeds size limit");body.append(p,n);
     },headers);
     if(response.status==404)throw std::runtime_error("catalog not found: "+url);
@@ -75,7 +76,7 @@ CatalogLoadResult loadCatalog(const std::string& source,const CatalogLoadOptions
     }catch(const std::exception&){}
     if(cached&&!options.refresh&&now-info.value("checked_at",0.)<options.maxAgeSeconds)return {*cached,true,true,{}};
     try {
-        auto [body,response]=request(source,cached?info.value("etag",std::string{}):std::string{},options.timeoutSeconds);
+        auto [body,response]=request(source,cached?info.value("etag",std::string{}):std::string{},options.timeoutSeconds,options.cancelled);
         if(response.status==304&&!cached)throw std::runtime_error("catalog returned 304 without cached content");
         auto manifest=response.status==304?*cached:parseOpenDataManifest(body,source);
         std::string warning;
