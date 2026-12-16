@@ -242,10 +242,19 @@ std::int64_t remoteCacheMinFreeBytes()
     return static_cast<std::int64_t>(iniNumber("remote_cache_min_free_gib", kRemoteCacheMinFreeGibDefault)) * kGib;
 }
 
+static std::atomic<int> automaticDownloadParallelism{0};
+
+void setAutomaticDownloadParallelism(int connections)
+{
+    automaticDownloadParallelism = std::max(0, connections);
+}
+
 std::optional<int> remoteDownloadParallelism()
 {
-    if (iniBool("remote_download_automatic", kRemoteDownloadAutomaticDefault))
-        return std::nullopt;
+    if (iniBool("remote_download_automatic", kRemoteDownloadAutomaticDefault)) {
+        const int connections = automaticDownloadParallelism;
+        return connections ? std::optional(connections) : std::nullopt;
+    }
     return static_cast<int>(std::clamp<unsigned long long>(
         iniNumber("remote_download_parallelism", kRemoteDownloadParallelismDefault), 1, 64));
 }

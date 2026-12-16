@@ -36,6 +36,10 @@ enum class RemoteOffline { Off, On, Fill };
 // The byte limit of the remote cache root; nullopt means unlimited.
 [[nodiscard]] std::optional<std::int64_t> remoteCacheMaxBytes();
 [[nodiscard]] std::int64_t remoteCacheMinFreeBytes();
+// What remoteDownloadParallelism() is in this process while the user leaves it automatic:
+// for a tool that mostly waits for downloads (vc_reader's default suits browsing).
+// Applies to arrays opened afterwards.
+void setAutomaticDownloadParallelism(int connections);
 // Simultaneous downloads; nullopt leaves the choice to vc_reader.
 [[nodiscard]] std::optional<int> remoteDownloadParallelism();
 // kRemoteOffline; an unknown value is "off".

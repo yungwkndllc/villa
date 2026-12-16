@@ -78,6 +78,15 @@ TEST_CASE("remoteOpenOptions maps the INI to vc_reader options")
         CHECK_FALSE(options.cacheMinFreeBytes.has_value());
         CHECK(options.connections == 4);
     }
+    SUBCASE("a tool's own parallelism yields to the user's")
+    {
+        vc::settings::setAutomaticDownloadParallelism(48);
+        std::ofstream(config / "VC3D.ini") << "[perf]\n";
+        CHECK(vc::settings::remoteOpenOptions(root).connections == 48);
+        std::ofstream(config / "VC3D.ini") << "[perf]\nremote_download_automatic=false\nremote_download_parallelism=4\n";
+        CHECK(vc::settings::remoteOpenOptions(root).connections == 4);
+        vc::settings::setAutomaticDownloadParallelism(0);
+    }
     unsetenv("VC3D_CONFIG_DIR");
     fs::remove_all(config);
 }

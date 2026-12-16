@@ -16,11 +16,13 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <vector>
@@ -208,6 +210,80 @@ TEST_CASE("vc_render_tifxyz exits non-zero when a remote volume cannot be read")
                                 (root / "render").string() + "\" > \"" + (root / "log.txt").string() + "\" 2>&1";
     CHECK(std::system(command.c_str()) != 0);
     CHECK(server.requestCount("/ct.zarr/0/0.0.0") > 0);
+    std::error_code ignored;
+    fs::remove_all(root, ignored);
+}
+
+TEST_CASE("vc_render_tifxyz downloads the chunks of a tile together")
+{
+    const char* renderer = std::getenv("VC_RENDER_TIFXYZ_BIN");
+    REQUIRE(renderer);
+    const auto root = fs::temp_directory_path() /
+                      ("vc-render-together-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    const auto store = root / "store" / "ct.zarr";
+    vcr::zarr::createGroup(store);
+    // 4 x 4 chunks under one 64-pixel tile; one of them is not stored.
+    auto writer = vcr::zarr::Writer::create(store / "0", {.shape = {16, 64, 64}, .chunks = {16, 16, 16}, .compressor = ""});
+    for (int cy = 0; cy < 4; ++cy)
+        for (int cx = 0; cx < 4; ++cx) {
+            if (cy == 2 && cx == 1) continue;
+            std::vector<std::uint8_t> voxels(16 * 16 * 16);
+            for (std::size_t i = 0; i < voxels.size(); ++i)
+                voxels[i] = std::uint8_t(20 + cy * 40 + cx * 10 + int(i % 7) + int(i / 16 % 5));
+            writer.writeChunk({0, cy, cx}, voxels.data(), voxels.size());
+        }
+    const int width = 60, height = 60;
+    const auto surface = root / "surface";
+    fs::create_directories(surface);
+    writeSurfaceAxis(surface / "x.tif", height, width, [](int, int x) { return float(x) + 1.25f; });
+    writeSurfaceAxis(surface / "y.tif", height, width, [](int y, int) { return float(y) + 1.5f; });
+    writeSurfaceAxis(surface / "z.tif", height, width, [](int, int) { return 8.0f; });
+    std::ofstream(surface / "meta.json") << nlohmann::json{
+        {"format", "tifxyz"}, {"type", "seg"}, {"uuid", "surface"}, {"scale", {1, 1}},
+        {"bbox", {{1.25, 1.5, 8}, {width + .25, height + .5, 8}}}}.dump();
+
+    // Holds the answers until eight chunks are asked for at once, or gives up after a while.
+    std::mutex mutex;
+    std::condition_variable asked;
+    int waiting = 0;
+    bool together = false, gaveUp = false;
+    vc::test::LoopbackHttpServer server;
+    server.serveDirectory(root / "store");
+    server.setHandler([&](const vc::test::LoopbackHttpServer::Request& request)
+                          -> std::optional<vc::test::LoopbackHttpServer::Response> {
+        if (request.path.find("/0/0.") == std::string::npos) return std::nullopt;
+        std::unique_lock lock(mutex);
+        if (++waiting >= 8) together = true;
+        asked.notify_all();
+        if (!asked.wait_for(lock, std::chrono::seconds(5), [&] { return together || gaveUp; })) gaveUp = true;
+        --waiting;
+        return std::nullopt;
+    });
+    const auto config = root / "config";
+    fs::create_directories(config);
+    std::ofstream(config / "cache.json") << nlohmann::json{{"version", 1}, {"root", (root / "cache").string()}}.dump();
+    const auto render = [&](const std::string& volume, const std::string& name, const std::string& extra) {
+        const std::string command = "VC3D_CONFIG_DIR=\"" + config.string() + "\" OMP_NUM_THREADS=1 \"" + renderer + "\" -v \"" + volume +
+                                    "\" -s \"" + surface.string() + "\" -g 0 --scale 1 --zarr-compressor none --pyramid false --zarr-output \"" +
+                                    (root / name).string() + "\" " + extra + " > \"" + (root / "log.txt").string() + "\" 2>&1";
+        REQUIRE(std::system(command.c_str()) == 0);
+        return readLevel(root / name / "0");
+    };
+    const std::string composite = "--composite-start -3 --composite-end 3 --accum-type alpha";
+    for (const std::string& extra : {std::string("--num-slices 3"), composite}) {
+        CAPTURE(extra);
+        const auto suffix = std::to_string(extra.size());
+        const auto local = render(store.string(), "local" + suffix, extra);
+        CHECK(std::any_of(local.bytes.begin(), local.bytes.end(), [](std::uint8_t v) { return v > 100; }));
+        CHECK(render(server.url() + "/ct.zarr", "remote" + suffix, extra) == local);
+        const auto downloads = server.requests().size();
+        CHECK(render(server.url() + "/ct.zarr", "cached" + suffix, extra) == local);
+        if (extra == composite) continue;
+        CHECK(together);
+        for (int c = 0; c < 16; ++c)
+            CHECK(server.requestCount("/ct.zarr/0/0." + std::to_string(c / 4) + "." + std::to_string(c % 4)) <= 2);
+        CHECK(server.requests().size() - downloads < 16);  // the second run reads the disk cache
+    }
     std::error_code ignored;
     fs::remove_all(root, ignored);
 }

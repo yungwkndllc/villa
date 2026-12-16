@@ -226,6 +226,16 @@ static RenderSurface renderSurface(const QuadSurface& surf, vcr::grid::Interpola
     return r;
 }
 
+// Reads the chunks of `volume` at `keys` (vcr::grid::Result::missingChunks) into its
+// caches, several at a time.
+static void fetchChunks(vcr::Array& volume, const std::vector<std::int64_t>& keys)
+{
+    const auto& grid = volume.chunk_grid();
+    volume.parallel_for(keys.size(), [&](std::size_t i) {
+        (void)volume.chunk({keys[i] / grid[2] / grid[1], keys[i] / grid[2] % grid[1], keys[i] % grid[2]});
+    });
+}
+
 // A tile's layers at `offsets` along the (--flip-normals: negated) normal, linear or
 // nearest, optionally reduced to one image; NaN where the surface has no point.
 static vcr::grid::Result sampleTile(const RenderSurface& surface, const vcr::grid::Raster& raster,
@@ -241,6 +251,17 @@ static vcr::grid::Result sampleTile(const RenderSurface& surface, const vcr::gri
         for (auto& o : request.offsets)
             o = -o;
     request.composite = composite;
+    if (volume.remote() && !request.levels.front().cuda) {
+        // Sampling downloads a chunk when it reaches a voxel of it, one after another.
+        // Sample from the caches first: that is the tile when they hold all of it, and
+        // otherwise names the chunks to download together.
+        request.cachedOnly = true;
+        auto cached = vcr::grid::sample(*surface.grid, raster, request);
+        if (cached.missingChunks.front().empty())
+            return cached;
+        fetchChunks(volume, cached.missingChunks.front());
+        request.cachedOnly = false;
+    }
     return vcr::grid::sample(*surface.grid, raster, request);
 }
 
@@ -1213,6 +1234,9 @@ int main(int argc, char *argv[])
     // level g, i.e. physical level g + baseScaleLevel().
     // Decoded chunks are kept in the process memory cache, of --cache-gb.
     vcr::cache::configureProcessCaches({.memoryBytes = cache_bytes});
+    // Storage such as S3 limits each connection, so a render that has to download its
+    // volume is as fast as it has connections, until the network is full.
+    vc::settings::setAutomaticDownloadParallelism(48);
     std::shared_ptr<Volume> opened;
     try {
         opened = Volume::Open(useRemoteCache ? remoteUrl : vol_path.string());
