@@ -15,17 +15,21 @@ static void fetchRemoteSurface(const std::string& location, const std::filesyste
 {
     auto base = vcr::catalog::resolveOpenDataUrl(location);
     base = vcr::withoutTrailingSlashes(std::move(base), true);
-    auto& client = *vcr::httpClient();
-    for (const auto& [name, required] : std::initializer_list<std::pair<const char*, bool>>{
-             {"meta.json", true}, {"x.tif", true}, {"y.tif", true}, {"z.tif", true},
-             {"mask.tif", false}}) {
-        std::vector<std::uint8_t> body;
-        if (!client.get(base + "/" + name, body)) {
-            if (required) throw std::runtime_error("remote surface is missing " + std::string(name) + ": " + base);
-            continue;
-        }
-        vcr::atomic_write((directory / name).string(), body.data(), body.size());
-    }
+    // Request slots of its own, so that a download does not take those of the volume on screen.
+    vcr::HttpOptions options;
+    options.connections = 12;
+    const auto client = vcr::httpClient(options);
+    const auto save = [&](const std::string& name, const std::optional<std::vector<std::uint8_t>>& body, bool required) {
+        if (body) vcr::atomic_write((directory / name).string(), body->data(), body->size());
+        else if (required) throw std::runtime_error("remote surface is missing " + name + ": " + base);
+    };
+    // meta.json first: without it there is no surface to download.
+    save("meta.json", client->get_files({base + "/meta.json"}).front(), true);
+    const std::vector<std::string> names{"x.tif", "y.tif", "z.tif", "mask.tif"};
+    std::vector<std::string> urls;
+    for (const auto& name : names) urls.push_back(base + "/" + name);
+    const auto files = client->get_files(urls);
+    for (std::size_t k = 0; k < names.size(); ++k) save(names[k], files[k], names[k] != "mask.tif");
 }
 
 Prepared readRemoteSurfaceGeometry(const std::string& location)
