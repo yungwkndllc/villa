@@ -38,6 +38,7 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <system_error>
 #include <thread>
 #include <vector>
 
@@ -362,6 +363,62 @@ public:
         return response;
     }
 
+    // GET several whole files at once, large ones in byte ranges, over up to this
+    // client's `connections` requests: storage such as S3 limits each connection,
+    // not their sum. One body per URL, nullopt for 404 (not stored). A file is asked
+    // for with one small range first, whose answer tells its size; a server that
+    // ignores ranges answers it with the whole file. The other ranges must come from
+    // the version (strong ETag) of the first, and a file without one is read in one
+    // request. Retries and errors as get(); the first error ends the remaining work.
+    std::vector<std::optional<std::vector<std::uint8_t>>> get_files(const std::vector<std::string>& urls,
+                                                                    std::size_t part_bytes = std::size_t(1) << 20)
+    {
+        const std::size_t probe = std::min<std::size_t>(std::size_t(64) << 10, part_bytes);
+        std::vector<std::optional<std::vector<std::uint8_t>>> files(urls.size());
+        struct Part { std::size_t file, offset, length; };
+        std::vector<Part> parts;
+        std::vector<std::string> versions(urls.size());
+        std::mutex mutex;  // guards parts
+        in_parallel(urls.size(), [&](std::size_t i) {
+            std::vector<std::uint8_t> body;
+            const auto whole = [&] { if (get(urls[i], body)) files[i] = std::move(body); };
+            if (sftp::isSftpUrl(urls[i])) return whole();
+            const auto first = perform("GET", urls[i], [&] { body.clear(); }, [&](const char* data, std::size_t n) {
+                body.insert(body.end(), data, data + n);
+            }, {{"Range", "bytes=0-" + std::to_string(probe - 1)}, {"Accept-Encoding", "identity"}}, 200, {}, nullptr, 0, true);
+            if (first.status == 404) return;
+            if (first.status == 200) {
+                files[i] = std::move(body);
+                return;
+            }
+            unsigned long long begin = 0, last = 0, size = 0;
+            const bool known = first.status == 206 && std::sscanf(first.content_range.c_str(), "bytes %llu-%llu/%llu", &begin, &last, &size) == 3 &&
+                               begin == 0 && last + 1 == body.size() && size >= body.size();
+            if (known && size == body.size()) {
+                files[i] = std::move(body);
+                return;
+            }
+            if (!known || first.etag.empty() || first.etag.rfind("W/", 0) == 0) return whole();
+            const std::size_t have = body.size();
+            body.resize(size);
+            files[i] = std::move(body);
+            versions[i] = first.etag;
+            std::lock_guard lock(mutex);
+            for (std::size_t at = have; at < size; at += part_bytes)
+                parts.push_back({i, at, std::min<std::size_t>(part_bytes, size - at)});
+        });
+        in_parallel(parts.size(), [&](std::size_t i) {
+            const auto [file, offset, length] = parts[i];
+            std::vector<std::uint8_t> body;
+            const auto answer = get_range(urls[file], body, std::to_string(offset) + "-" + std::to_string(offset + length - 1),
+                                          length, versions[file]);
+            if (answer.status == 404 || answer.etag != versions[file])
+                throw std::runtime_error(urls[file] + " changed while it was read");
+            std::copy(body.begin(), body.end(), files[file]->begin() + static_cast<std::ptrdiff_t>(offset));
+        });
+        return files;
+    }
+
     // The same transport/auth/retry machinery as chunk reads, with a bounded
     // caller-owned sink. Exceptions from callbacks never cross the C ABI.
     HttpResponse get_stream(const std::string& url, std::function<void()> reset,
@@ -426,6 +483,37 @@ public:
     }
 
 private:
+    // Run fn(0) ... fn(n - 1), each once, on up to `connections` threads including this one, and wait.
+    // The first exception stops the items not started yet and is rethrown.
+    void in_parallel(std::size_t n, const std::function<void(std::size_t)>& fn)
+    {
+        std::atomic<std::size_t> next{0};
+        std::mutex mutex;
+        std::exception_ptr failure;
+        const auto work = [&] {
+            for (std::size_t i; (i = next.fetch_add(1)) < n;) {
+                try {
+                    fn(i);
+                } catch (...) {
+                    std::lock_guard lock(mutex);
+                    if (!failure) failure = std::current_exception();
+                    next = n;
+                }
+            }
+        };
+        std::vector<std::thread> threads;
+        for (std::size_t w = 1; w < std::min(n, static_cast<std::size_t>(options_.connections)); ++w) {
+            try {
+                threads.emplace_back(work);
+            } catch (const std::system_error&) {
+                break;  // out of threads: the ones started (and this one) do the rest
+            }
+        }
+        work();
+        for (auto& thread : threads) thread.join();
+        if (failure) std::rethrow_exception(failure);
+    }
+
     HttpResponse perform(const char* method, const std::string& url, const std::function<void()>& reset,
                          std::function<void(const char*, std::size_t)> write,
                          const std::vector<std::pair<std::string, std::string>>& extra, long body_status,
