@@ -256,7 +256,7 @@ consent for unrelated prompts. Bridge calls use dialog-free application cores:
   and UI-synchronization behavior for both callers.
 
 Bridge handlers suppress line-annotation error dialogs for the duration of
-dispatch, and again while a deferred activation completes. Other reusable cores
+dispatch, and again while a deferred surface download completes. Other reusable cores
 take explicit non-interactive options or optional status/error sinks. A bridge
 handler must never call `exec()` on a dialog.
 
@@ -537,6 +537,12 @@ All of these persist in the `.vcproj` and survive reopening it.
   are synchronous requests over the existing widget state.
 - `render.tifxyz`, trace, reoptimize, and alpha-composition refinement use the
   shared `tool` source.
+- A launch of one of these, or of SLIM, on a catalog surface whose geometry is
+  still remote downloads it first: a deferred response, completed within 15
+  minutes, while other calls are served. Anything else that refuses the launch
+  does so before the download, and is checked again after it. The job starts,
+  and its source becomes busy, only then; it does not start if the current
+  volume changed meanwhile (-32005) or the caller disconnected.
 - SLIM uses the `flatten` source and application
   lifecycle.
 - Crop and area recalculation are synchronous.

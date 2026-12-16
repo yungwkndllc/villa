@@ -113,6 +113,20 @@ private:
                                               const QString& fallbackMessage,
                                               const QString& segmentId,
                                               const QString& source);
+    // Same, but a launch that needs a catalog surface still to be downloaded
+    // defers its reply, downloads it and answers with `retry`, the request's
+    // own handler, so that everything is validated again.
+    [[noreturn]] void throwLaunchErrorOrDownload(const CommandLaunchError& error,
+                                                 const QString& fallbackMessage,
+                                                 const QString& segmentId,
+                                                 const QString& source,
+                                                 std::function<QJsonObject()> retry);
+    // Defer the current request, download the geometry of the listed catalog
+    // surface in the background, then answer with what `then` returns or throws.
+    // `then` is not called once the caller left or timed out. `failure` is the
+    // error message of a failed download.
+    [[noreturn]] void downloadThenAnswer(const std::string& segmentId, const QString& failure,
+                                         std::function<QJsonObject()> then);
 
     // --- Viewer registry ---
     struct ViewerEntry {

@@ -12,6 +12,8 @@ struct CommandLaunchError {
         RemoteVolume,
         ToolUnavailable,
         Busy,
+        // A catalog surface still to be downloaded; the launch can be repeated after that.
+        GeometryRemote,
     };
 
     Kind kind{Other};

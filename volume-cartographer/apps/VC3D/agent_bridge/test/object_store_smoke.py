@@ -269,12 +269,13 @@ def float_tiff(plane):
 
 
 def remote_activation(root, database, user_surface, launch):
-    """A catalog surface still on its server is downloaded by segments.activate without blocking VC3D."""
+    """A catalog surface still on its server is downloaded by segments.activate, and by a tool launch, without
+    blocking VC3D."""
     rows, cols = np.mgrid[:3, :3]
     files = {'x.tif': float_tiff(cols * 2.0 + 4), 'y.tif': float_tiff(rows * 2.0 + 4),
              'z.tif': float_tiff(np.full(rows.shape, 8.0)),
              'meta.json': json.dumps(dict(format='tifxyz', type='seg', uuid='remote', scale=[1, 1])).encode()}
-    names = ('first', 'second', 'abandoned', 'missing')
+    names = ('first', 'second', 'abandoned', 'missing', 'rendered', 'refused', 'unrendered')
     asked = {name: threading.Event() for name in names}  # the download started
     ready = {name: threading.Event() for name in names}  # it may continue
 
@@ -364,6 +365,44 @@ def remote_activation(root, database, user_surface, launch):
             error = refused(lambda: activate(agent, 'missing'))
             assert error.code == -32005 and 'missing' in error.data['detail'], error.data
             assert active() == ids['second']
+
+            # A tool launch downloads its surface first, answering other calls; the selection is not touched.
+            def render(connection, name, timeout=120):
+                return connection.call('render.tifxyz', dict(segmentId=ids[name], outputFormat='tif_stack',
+                                                             outputDir=str(root / 'renders' / name)), timeout=timeout)[0]
+
+            rendering = pool.submit(render, agent, 'rendered')
+            assert asked['rendered'].wait(30)
+            assert active() == ids['second'] and not rendering.done(), 'VC3D must answer other calls during the download'
+            ready['rendered'].set()
+            started = rendering.result(60)
+            assert started['kind'] == 'render.tifxyz' and active() == ids['second'], started
+            deadline = time.monotonic() + 60
+            while (status := client.call('job.status', {'jobId': started['jobId']}, timeout=30)[0])['state'] == 'running':
+                assert time.monotonic() < deadline, status
+                time.sleep(.1)
+            assert status['state'] == 'succeeded', status
+
+            # A launch refused for another reason (no trace_params.json here) downloads nothing.
+            error = refused(lambda: agent.call('tracer.run_trace', {'segmentId': ids['refused']}, timeout=30))
+            assert error.code == -32007 and not asked['refused'].is_set(), error.data
+
+            # No tool starts for a caller that left.
+            leaving = connect()
+            pool.submit(render, leaving, 'unrendered', 5)
+            assert asked['unrendered'].wait(30)
+            leaving.sock.shutdown(socket.SHUT_RDWR)
+            ready['unrendered'].set()
+            deadline = time.monotonic() + 30
+            while True:
+                with ObjectStore.open(str(copy), read_only=True) as store:
+                    if store.current_geometry(ids['unrendered']):
+                        break
+                assert time.monotonic() < deadline, 'the download continues without its caller'
+                time.sleep(.1)
+            time.sleep(.5)
+            assert client.call('job.status', {'source': 'tool'}, timeout=30)[0]['jobId'] == started['jobId']
+            assert not (root / 'renders' / 'unrendered').exists()
     finally:
         for event in ready.values():
             event.set()
@@ -372,7 +411,8 @@ def remote_activation(root, database, user_surface, launch):
         process.terminate()
         server.shutdown()
     print('Remote surfaces: segments.activate downloads without blocking other calls, keeps a later selection, '
-          'ignores a caller that left and reports a failed download', flush=True)
+          'ignores a caller that left and reports a failed download; a tool launch downloads its surface the same way, '
+          'and only when nothing else refuses it', flush=True)
 
 
 def run_job(client, method, params, timeout=120):

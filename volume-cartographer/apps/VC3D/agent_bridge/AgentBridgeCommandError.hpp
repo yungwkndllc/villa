@@ -30,6 +30,7 @@ inline AgentBridgeError commandLaunchErrorToBridgeError(
     case CommandLaunchError::Busy:
         data["source"] = source;
         return {-32004, "A job is already running", data};
+    case CommandLaunchError::GeometryRemote:
     case CommandLaunchError::InvalidState:
     case CommandLaunchError::Other:
         return {-32005, fallbackMessage, data};

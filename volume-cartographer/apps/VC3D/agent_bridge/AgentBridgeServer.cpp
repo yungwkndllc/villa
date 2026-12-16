@@ -39,6 +39,7 @@
 #include "LineAnnotationDialog.hpp"
 #include "MenuActionController.hpp"
 #include "OpenDataResourceSelection.hpp"
+#include "ObjectStoreRegions.hpp"
 #include "OpenDataSampleProject.hpp"
 #include "SeedingWidget.hpp"
 #include "SegmentationCommandHandler.hpp"
@@ -473,6 +474,31 @@ void AgentBridgeServer::broadcastNotification(const QString& method, const QJson
 }
 
 
+[[noreturn]] void AgentBridgeServer::throwLaunchErrorOrDownload(
+    const CommandLaunchError& error,
+    const QString& fallbackMessage,
+    const QString& segmentId,
+    const QString& source,
+    std::function<QJsonObject()> retry)
+{
+    // A retry has no current request, so it downloads nothing a second time.
+    if (error.kind != CommandLaunchError::GeometryRemote || !_currentSocket)
+        throwCommandLaunchError(error, fallbackMessage, segmentId, source);
+    const CState* state = _window ? _window->_state : nullptr;
+    downloadThenAnswer(segmentId.toStdString(), fallbackMessage,
+        [this, fallbackMessage, retry = std::move(retry),
+         volume = state ? state->currentVolumeId() : std::string()]() {
+            const CState* now = _window ? _window->_state : nullptr;
+            if (!now || now->currentVolumeId() != volume) {
+                QJsonObject data;
+                data["detail"] = "the current volume changed while the surface was downloaded";
+                throw AgentBridgeError{-32005, fallbackMessage, data};
+            }
+            return retry();
+        });
+}
+
+
 // ---------------------------------------------------------------------------
 // Viewer registry
 // ---------------------------------------------------------------------------
@@ -717,6 +743,55 @@ int AgentBridgeServer::beginDeferred(int timeoutMs, const QString& signalDesc)
     _pendingDeferred.insert(token, pd);
     pd.timer->start(timeoutMs);
     return token;
+}
+
+
+[[noreturn]] void AgentBridgeServer::downloadThenAnswer(
+    const std::string& segmentId, const QString& failure, std::function<QJsonObject()> then)
+{
+    // Above the download's own stall and retry limits, which report first.
+    constexpr int kTimeoutMs = 15 * 60 * 1000;
+    const auto* row = requireSurfaceCatalog(_window ? _window->_surfaceCatalog.get() : nullptr).row(segmentId);
+    if (!row) {
+        QJsonObject data;
+        data["kind"] = "segment";
+        data["id"] = QString::fromStdString(segmentId);
+        throw AgentBridgeError{-32007, "Segment not found", data};
+    }
+    const int token = beginDeferred(kTimeoutMs, "surface download");
+    vc3d::store::background<bool>(this,
+        [session = _window->_surfaceCatalog->session(), source = row->source, segmentId]() {
+            session->ensureGeometry(source, segmentId);
+            return true;
+        },
+        [this, token, segmentId, failure, then = std::move(then), source = row->source](vc3d::store::Outcome<bool> fetched) {
+            // Timed out, or the caller disconnected: nobody asks for this any more.
+            if (!_pendingDeferred.contains(token)) return;
+            const ScopedLineAnnotationDialogSuppression suppressDialogs(
+                _window ? _window->_lineAnnotationController.get() : nullptr);
+            try {
+                QString detail = fetched.error;
+                if (detail.isEmpty()) {
+                    const auto* now = _window && _window->_surfaceCatalog
+                        ? _window->_surfaceCatalog->row(segmentId) : nullptr;
+                    if (!now || now->source != source)
+                        detail = QStringLiteral("the project or its surfaces changed while the surface was downloaded");
+                }
+                if (!detail.isEmpty()) {
+                    QJsonObject data;
+                    data["detail"] = detail;
+                    throw AgentBridgeError{-32005, failure, data};
+                }
+                completeDeferredResult(token, then());
+            } catch (const AgentBridgeError& e) {
+                completeDeferredError(token, e.code, e.message, e.data);
+            } catch (const std::exception& e) {
+                QJsonObject data;
+                data["detail"] = QString::fromUtf8(e.what());
+                completeDeferredError(token, -32010, "Internal error", data);
+            }
+        });
+    throw AgentBridgeDeferred{};
 }
 
 

@@ -275,6 +275,16 @@ private:
     // `error` set otherwise.
     std::optional<StoredSurface> storedSurface(const std::string& id, CommandLaunchError* error,
                                                bool throughView = false) const;
+    // Whether the surface's geometry is in the store, where tools read it. Sets
+    // `error` to GeometryRemote for a catalog surface still to be downloaded.
+    // Checked last before a launch, so that a refused one downloads nothing.
+    bool geometryReady(const StoredSurface& stored, CommandLaunchError* error) const;
+    // Whether the runner exists and runs nothing; sets `error` otherwise.
+    bool runnerIdle(CommandLaunchError* error) const;
+    // Run `launch`, reporting failures in a dialog. If it needs the geometry of
+    // the remote catalog surface `id`, download that in the background and run it again.
+    using Launch = std::function<bool(CommandLaunchError*)>;
+    void launchInteractive(const std::string& id, Launch launch);
     // Same, reporting failures in a dialog; `checkRunner` also needs an idle runner.
     std::optional<StoredSurface> requireStoredSurface(const std::string& id, bool checkRunner,
                                                       bool throughView = false);
@@ -343,6 +353,8 @@ private:
     std::optional<ResumeLocalJob> _resumeLocalJob;
     std::optional<AlphaCompJob> _alphaCompJob;
     std::optional<GrowPatchSeedJob> _growPatchSeedJob;
+    // A launch is waiting for its surface to be downloaded.
+    bool _awaitingGeometry{false};
     // The merged trace params of the running Run Trace.
     std::unique_ptr<QTemporaryFile> _traceParamsFile;
 

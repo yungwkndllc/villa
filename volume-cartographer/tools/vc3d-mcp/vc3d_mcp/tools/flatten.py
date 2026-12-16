@@ -6,7 +6,7 @@ from typing import Any, Literal, Optional
 
 from mcp.server.fastmcp import Context
 
-from ..core import mcp, _call, _wait_for_job, _strip_none
+from ..core import SURFACE_DOWNLOAD_TIMEOUT_S, mcp, _call, _wait_for_job, _strip_none
 
 
 @mcp.tool()
@@ -27,6 +27,8 @@ async def vc3d_render_tifxyz(
     -- poll vc3d_job_status).
 
     segment_id: id of the segment to render.
+    A catalog surface whose geometry is still remote is downloaded first, which
+    can take minutes; other tools work meanwhile.
     output_format: "zarr" (OME-Zarr store) or "tif_stack" (per-slice TIFFs).
     This choice is the headline capability over the GUI, which only produces a
     TIFF stack.
@@ -62,6 +64,7 @@ async def vc3d_render_tifxyz(
                 "voxelSize": voxel_size,
             }
         ),
+        timeout=SURFACE_DOWNLOAD_TIMEOUT_S,
     )
     return await _wait_for_job(result["jobId"], wait, result, ctx)
 
@@ -86,6 +89,8 @@ async def vc3d_flatten_slim(
     (no OBJ files). No dialog is ever shown.
 
     segment_id: id of the segment to flatten.
+    A catalog surface whose geometry is still remote is downloaded first, which
+    can take minutes; other tools work meanwhile.
     iterations: flatboi iterations, >= 1 (default 50).
     tolerance: convergence tolerance; 0 (default) runs all iterations.
     energy_type: "symmetric_dirichlet" (default) or "conformal".
@@ -113,5 +118,6 @@ async def vc3d_flatten_slim(
                 "outputName": output_name,
             }
         ),
+        timeout=SURFACE_DOWNLOAD_TIMEOUT_S,
     )
     return await _wait_for_job(result["jobId"], wait, result, ctx)

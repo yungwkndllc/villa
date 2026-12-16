@@ -4,6 +4,7 @@
 #include "CState.hpp"
 #include "SurfacePanelController.hpp"
 #include "SurfaceCatalog.hpp"
+#include "ObjectStoreRegions.hpp"
 #include "VCSettings.hpp"
 #include "OpenDataNormalGrids.hpp"
 #include "OpenDataResourceSelection.hpp"
@@ -475,18 +476,6 @@ SegmentationCommandHandler::storedSurface(const std::string& id, CommandLaunchEr
                CommandLaunchError::SegmentNotFound);
         return std::nullopt;
     }
-    if (row->fromCatalog()) {
-        // Tools read the store file: the catalog geometry must be there.
-        try {
-            _surfacePanel->catalog()->session()->ensureGeometry(row->source, id);
-        } catch (const std::exception& fetchError) {
-            setErr(tr("%1 could not be fetched from Open Data: %2")
-                       .arg(QString::fromStdString(row->record.name.empty() ? id : row->record.name),
-                            QString::fromUtf8(fetchError.what())),
-                   CommandLaunchError::InvalidState);
-            return std::nullopt;
-        }
-    }
     if (throughView ? !row->bound() : !row->toolInput()) {
         setErr((throughView ? tr("Surface %1 does not open in the current volume.")
                             : tr("Surface %1 is not stored in the current volume's voxels; tools read stored coordinates."))
@@ -497,6 +486,87 @@ SegmentationCommandHandler::storedSurface(const std::string& id, CommandLaunchEr
     stored->uuid = id;
     stored->name = QString::fromStdString(row->record.name.empty() ? id : row->record.name);
     return stored;
+}
+
+bool SegmentationCommandHandler::geometryReady(const StoredSurface& stored, CommandLaunchError* error) const
+{
+    const CommandLaunchErrorSetter setErr{error};
+    auto* catalog = _surfacePanel ? _surfacePanel->catalog() : nullptr;
+    const auto* row = catalog ? catalog->row(stored.uuid) : nullptr;
+    if (!row) {
+        setErr(tr("Surface not in the object store: %1").arg(QString::fromStdString(stored.uuid)),
+               CommandLaunchError::SegmentNotFound);
+        return false;
+    }
+    if (!row->fromCatalog() || catalog->session()->hosted(row->source)) return true;
+    try {
+        const auto current = catalog->session()->currentObject(row->source, stored.uuid);
+        if (!current || current->geometryRevision) return true;
+    } catch (const std::exception& e) {
+        setErr(QString::fromUtf8(e.what()), CommandLaunchError::InvalidState);
+        return false;
+    }
+    setErr(tr("%1 is not downloaded from Open Data yet.").arg(stored.name), CommandLaunchError::GeometryRemote);
+    return false;
+}
+
+bool SegmentationCommandHandler::runnerIdle(CommandLaunchError* error) const
+{
+    const CommandLaunchErrorSetter setErr{error};
+    if (!_cmdRunner) {
+        setErr(tr("Command line tools not available"), CommandLaunchError::ToolUnavailable);
+        return false;
+    }
+    if (_cmdRunner->isRunning()) {
+        setErr(tr("A command line tool is already running."), CommandLaunchError::Busy);
+        return false;
+    }
+    return true;
+}
+
+void SegmentationCommandHandler::launchInteractive(const std::string& id, Launch launch)
+{
+    CommandLaunchError error;
+    if (launch(&error)) return;
+    auto* catalog = _surfacePanel ? _surfacePanel->catalog() : nullptr;
+    const auto* row = catalog ? catalog->row(id) : nullptr;
+    if (error.kind != CommandLaunchError::GeometryRemote || !row) {
+        QMessageBox::warning(_parentWidget, tr("Error"), error.message);
+        return;
+    }
+    if (_awaitingGeometry) {
+        QMessageBox::warning(_parentWidget, tr("Warning"),
+                             tr("Another tool is waiting for its surface to be downloaded."));
+        return;
+    }
+    _awaitingGeometry = true;
+    const QString name = QString::fromStdString(row->record.name.empty() ? id : row->record.name);
+    emit statusMessage(tr("Downloading surface %1; the tool starts when it is here...").arg(name), 0);
+    vc3d::store::background<bool>(this,
+        [session = catalog->session(), source = row->source, id]() {
+            session->ensureGeometry(source, id);
+            return true;
+        },
+        [this, id, name, source = row->source, volume = _state->currentVolumeId(),
+         launch = std::move(launch)](vc3d::store::Outcome<bool> fetched) {
+            _awaitingGeometry = false;
+            if (!fetched.error.isEmpty()) {
+                emit statusMessage(tr("Surface %1 was not downloaded").arg(name), 5000);
+                QMessageBox::warning(_parentWidget, tr("Error"),
+                                     tr("%1 could not be fetched from Open Data: %2").arg(name, fetched.error));
+                return;
+            }
+            auto* catalog = _surfacePanel ? _surfacePanel->catalog() : nullptr;
+            const auto* now = catalog ? catalog->row(id) : nullptr;
+            if (!now || now->source != source || _state->currentVolumeId() != volume) {
+                emit statusMessage(tr("Downloaded surface %1; the tool was not started because "
+                                      "the project or volume changed").arg(name), 8000);
+                return;
+            }
+            emit statusMessage(tr("Downloaded surface %1").arg(name), 3000);
+            CommandLaunchError error;
+            if (!launch(&error)) QMessageBox::warning(_parentWidget, tr("Error"), error.message);
+        });
 }
 
 std::optional<SegmentationCommandHandler::StoredSurface>
@@ -597,12 +667,11 @@ void SegmentationCommandHandler::onRenderSegment(const std::string& segmentId)
     params.rotateDegrees = dlg.rotateDegrees();
     params.flipAxis = dlg.flipAxis();
     params.includeTifs = dlg.includeTifs();
-    CommandLaunchError error;
-    if (!startRenderImpl(segmentId, params, /*interactive=*/true, &error, nullptr)) {
-        QMessageBox::warning(_parentWidget, tr("Error"), error.message);
-        return;
-    }
-    emit statusMessage(tr("Rendering surface: %1").arg(stored->name), 5000);
+    launchInteractive(segmentId, [this, segmentId, params, name = stored->name](CommandLaunchError* error) {
+        if (!startRenderImpl(segmentId, params, /*interactive=*/true, error, nullptr)) return false;
+        emit statusMessage(tr("Rendering surface: %1").arg(name), 5000);
+        return true;
+    });
 }
 
 void SegmentationCommandHandler::onSlimFlatten(const std::string& segmentId)
@@ -634,11 +703,9 @@ void SegmentationCommandHandler::onSlimFlatten(const std::string& segmentId)
               << " hardware_concurrency=" << std::thread::hardware_concurrency()
               << std::endl;
 
-    CommandLaunchError error;
-    if (!startSlimFlattenImpl(segmentId, params, /*interactive=*/true, &error, nullptr)) {
-        QMessageBox::critical(_parentWidget, tr("Error"), error.message);
-        emit statusMessage(tr("SLIM-flatten failed"), 5000);
-    }
+    launchInteractive(segmentId, [this, segmentId, params](CommandLaunchError* error) {
+        return startSlimFlattenImpl(segmentId, params, /*interactive=*/true, error, nullptr);
+    });
 }
 
 void SegmentationCommandHandler::onGrowSegmentFromSegment(const std::string& segmentId)
@@ -679,13 +746,11 @@ void SegmentationCommandHandler::onGrowSegmentFromSegment(const std::string& seg
     params.sourceTag = dlg.sourceTag();
     params.outputTag = dlg.outputTag();
 
-    CommandLaunchError error;
-    if (!startRunTraceImpl(segmentId, params, /*interactive=*/true, &error)) {
-        QMessageBox::warning(_parentWidget, tr("Error"), error.message);
-        return;
-    }
-
-    emit statusMessage(tr("Growing surface from: %1").arg(stored->name), 5000);
+    launchInteractive(segmentId, [this, segmentId, params, name = stored->name](CommandLaunchError* error) {
+        if (!startRunTraceImpl(segmentId, params, /*interactive=*/true, error)) return false;
+        emit statusMessage(tr("Growing surface from: %1").arg(name), 5000);
+        return true;
+    });
 }
 
 bool SegmentationCommandHandler::startRunTrace(const std::string& segmentId,
@@ -736,6 +801,8 @@ bool SegmentationCommandHandler::startRunTraceImpl(
                CommandLaunchError::InputNotFound);
         return false;
     }
+
+    if (!geometryReady(*stored, error)) return false;
 
     // Merge overrides over trace_params.json and write the launch copy.
     QJsonObject base;
@@ -842,6 +909,8 @@ bool SegmentationCommandHandler::startRenderImpl(const std::string& segmentId,
         return false;
     }
 
+    if (!geometryReady(*stored, error)) return false;
+
     // An explicit output pattern, else one in the output base (relative to the
     // package, or the surface's export directory), created if needed.
     QString outputPattern = params.outputPattern;
@@ -929,6 +998,8 @@ bool SegmentationCommandHandler::startSlimFlattenImpl(const std::string& segment
                CommandLaunchError::ToolUnavailable);
         return false;
     }
+
+    if (!geometryReady(*stored, error)) return false;
 
     const QString outputName = params.outputName.isEmpty() ? stored->name + QStringLiteral("_flatboi") : params.outputName;
     const int iters = params.iterations > 0 ? params.iterations : 50;
@@ -1046,29 +1117,36 @@ void SegmentationCommandHandler::onNeighborCopyRequested(const QString& segmentI
     params["neighbor_spike_window"] = dlg.neighborSpikeWindow();
     params["refine"] = refine;
 
-    auto paramsFile = std::make_unique<QTemporaryFile>(QDir::temp().filePath("neighbor_copy_XXXXXX.json"));
-    if (!paramsFile->open()) {
-        QMessageBox::warning(_parentWidget, tr("Error"), tr("Failed to create temporary params file."));
-        return;
-    }
-    paramsFile->write(QJsonDocument(params).toJson(QJsonDocument::Indented));
-    paramsFile->flush();
+    launchInteractive(stored->uuid, [this, stored = *stored, copyOut, params, selectedVolumePath, outputTag,
+                                     volumeId = dlg.selectedVolumeId()](CommandLaunchError* error) {
+        const CommandLaunchErrorSetter setErr{error};
+        if (!runnerIdle(error)) return false;
+        if (_neighborCopyJob) {
+            setErr(tr("Another neighbor copy request is already running."), CommandLaunchError::Busy);
+            return false;
+        }
+        if (!geometryReady(stored, error)) return false;
+        auto paramsFile = std::make_unique<QTemporaryFile>(QDir::temp().filePath("neighbor_copy_XXXXXX.json"));
+        if (!paramsFile->open()) {
+            setErr(tr("Failed to create temporary params file."));
+            return false;
+        }
+        paramsFile->write(QJsonDocument(params).toJson(QJsonDocument::Indented));
+        paramsFile->flush();
 
-    _cmdRunner->setStore(stored->store, stored->voxelScale);
-    _cmdRunner->setNeighborCopyParams(selectedVolumePath, paramsFile->fileName(), segmentId,
-                                      dlg.selectedVolumeId(), outputTag, QString());
-    _cmdRunner->showConsoleOutput();
-    _neighborCopyJob = NeighborCopyJob{copyOut, std::move(paramsFile)};
-    if (!_cmdRunner->execute(CommandLineToolRunner::Tool::NeighborCopy)) {
-        QMessageBox::warning(_parentWidget, tr("Error"), tr("Failed to launch neighbor copy."));
-        _neighborCopyJob.reset();
-        return;
-    }
-
-    emit statusMessage(tr("Copy %1 started for %2")
-                                 .arg(copyOut ? tr("out") : tr("in"))
-                                 .arg(stored->name),
-                             5000);
+        _cmdRunner->setStore(stored.store, stored.voxelScale);
+        _cmdRunner->setNeighborCopyParams(selectedVolumePath, paramsFile->fileName(), QString::fromStdString(stored.uuid),
+                                          volumeId, outputTag, QString());
+        _cmdRunner->showConsoleOutput();
+        _neighborCopyJob = NeighborCopyJob{copyOut, std::move(paramsFile)};
+        if (!_cmdRunner->execute(CommandLineToolRunner::Tool::NeighborCopy)) {
+            _neighborCopyJob.reset();
+            setErr(tr("Failed to launch neighbor copy."));
+            return false;
+        }
+        emit statusMessage(tr("Copy %1 started for %2").arg(copyOut ? tr("out") : tr("in")).arg(stored.name), 5000);
+        return true;
+    });
 }
 
 QJsonObject SegmentationCommandHandler::buildResumeLocalBaseParamsJson() const
@@ -1159,13 +1237,11 @@ void SegmentationCommandHandler::onResumeLocalGrowPatchRequested(const QString& 
         params.paramOverrides = *extraParams;
     }
 
-    CommandLaunchError error;
-    if (!startResumeLocalGrowPatchImpl(segmentId.toStdString(), params,
-                                       /*interactive=*/true, &error)) {
-        QMessageBox::warning(_parentWidget, tr("Error"), error.message);
-        return;
-    }
-    emit statusMessage(tr("Resume-opt local GrowPatch started for %1").arg(segmentId), 5000);
+    launchInteractive(segmentId.toStdString(), [this, segmentId, params](CommandLaunchError* error) {
+        if (!startResumeLocalGrowPatchImpl(segmentId.toStdString(), params, /*interactive=*/true, error)) return false;
+        emit statusMessage(tr("Resume-opt local GrowPatch started for %1").arg(segmentId), 5000);
+        return true;
+    });
 }
 
 bool SegmentationCommandHandler::startResumeLocalGrowPatch(const std::string& segmentId,
@@ -1234,6 +1310,8 @@ bool SegmentationCommandHandler::startResumeLocalGrowPatchImpl(
         return fail(tr("Unknown volume id: %1").arg(selectedVolumeId),
                     CommandLaunchError::VolumeNotFound);
     }
+
+    if (!geometryReady(*stored, error)) return false;
 
     const QJsonObject paramsJson =
         buildResumeLocalParamsJson(params.paramOverrides);
@@ -1569,12 +1647,17 @@ void SegmentationCommandHandler::onConvertToObj(const std::string& segmentId)
 
     // The tool publishes the OBJ as an artifact of the surface version it read;
     // the runner copies it to the exports folder and reports that path.
-    _cmdRunner->setStore(stored->store, stored->voxelScale);
-    _cmdRunner->setToObjParams(QString::fromStdString(stored->uuid), objName, stored->volumeUuid);
-    _cmdRunner->setNextOmpThreads(dlg.ompThreads());
-    _cmdRunner->setToObjOptions(dlg.normalizeUV(), dlg.alignGrid());
-    _cmdRunner->execute(CommandLineToolRunner::Tool::tifxyz2obj);
-    emit statusMessage(tr("Converting surface to OBJ: %1").arg(stored->name), 5000);
+    launchInteractive(segmentId, [this, stored = *stored, objName, threads = dlg.ompThreads(),
+                                  normalizeUV = dlg.normalizeUV(), alignGrid = dlg.alignGrid()](CommandLaunchError* error) {
+        if (!runnerIdle(error) || !geometryReady(stored, error)) return false;
+        _cmdRunner->setStore(stored.store, stored.voxelScale);
+        _cmdRunner->setToObjParams(QString::fromStdString(stored.uuid), objName, stored.volumeUuid);
+        _cmdRunner->setNextOmpThreads(threads);
+        _cmdRunner->setToObjOptions(normalizeUV, alignGrid);
+        _cmdRunner->execute(CommandLineToolRunner::Tool::tifxyz2obj);
+        emit statusMessage(tr("Converting surface to OBJ: %1").arg(stored.name), 5000);
+        return true;
+    });
 }
 
 void SegmentationCommandHandler::onCropSurfaceToValidRegion(const std::string& segmentId)
@@ -1784,12 +1867,12 @@ void SegmentationCommandHandler::onAlphaCompRefine(const std::string& segmentId)
         return;
     }
 
-    CommandLaunchError error;
-    if (!startAlphaCompRefineImpl(segmentId, dlg.request(), /*interactive=*/true, &error)) {
-        QMessageBox::warning(_parentWidget, tr("Error"), error.message);
-        return;
-    }
-    emit statusMessage(tr("Refining surface: %1").arg(stored->name), 5000);
+    const AlphaCompRefineParams params = dlg.request();
+    launchInteractive(segmentId, [this, segmentId, params, name = stored->name](CommandLaunchError* error) {
+        if (!startAlphaCompRefineImpl(segmentId, params, /*interactive=*/true, error)) return false;
+        emit statusMessage(tr("Refining surface: %1").arg(name), 5000);
+        return true;
+    });
 }
 
 bool SegmentationCommandHandler::startAlphaCompRefine(const std::string& segmentId,
@@ -1858,6 +1941,8 @@ bool SegmentationCommandHandler::startAlphaCompRefineImpl(
     if (vc3d::findToolExecutable(QStringLiteral("vc_objrefine")).isEmpty()) {
         return fail(tr("vc_objrefine not found or not executable"), CommandLaunchError::ToolUnavailable);
     }
+
+    if (!geometryReady(*stored, error)) return false;
 
     // The output is a new surface's name, or none to refine in place.
     const QString newName = params.inPlace ? QString()

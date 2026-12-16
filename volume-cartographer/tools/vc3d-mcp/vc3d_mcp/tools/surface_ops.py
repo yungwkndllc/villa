@@ -6,7 +6,7 @@ from typing import Any, Optional
 
 from mcp.server.fastmcp import Context
 
-from ..core import mcp, _call, _wait_for_job, _strip_none
+from ..core import SURFACE_DOWNLOAD_TIMEOUT_S, mcp, _call, _wait_for_job, _strip_none
 
 
 @mcp.tool()
@@ -38,6 +38,8 @@ async def vc3d_reoptimize_segment(
     Asynchronous (a source:"tool" job -- poll vc3d_job_status). No dialog shown.
 
     segment_id: id of the segment to reoptimize.
+    A catalog surface whose geometry is still remote is downloaded first, which
+    can take minutes; other tools work meanwhile.
     volume_id: vpkg volume id; default is the current volume.
     omp_threads: OMP_NUM_THREADS for the run, >= 0 (default 1; 0 => runner
     default).
@@ -59,6 +61,7 @@ async def vc3d_reoptimize_segment(
                 "paramOverrides": param_overrides,
             }
         ),
+        timeout=SURFACE_DOWNLOAD_TIMEOUT_S,
     )
     return await _wait_for_job(result["jobId"], wait, result, ctx)
 
@@ -88,6 +91,8 @@ async def vc3d_refine_segment_alpha_comp(
     job -- poll vc3d_job_status). No dialog is ever shown. Rejects remote volumes.
 
     segment_id: id of the segment to refine.
+    A catalog surface whose geometry is still remote is downloaded first, which
+    can take minutes; other tools work meanwhile.
     refine: run the refine pass (default true).
     start/stop/step: alpha-sweep range (defaults -6 / 30 / 2).
     low/high: intensity clamp bounds (defaults 26 / 255).
@@ -127,5 +132,6 @@ async def vc3d_refine_segment_alpha_comp(
                 "inPlace": in_place,
             }
         ),
+        timeout=SURFACE_DOWNLOAD_TIMEOUT_S,
     )
     return await _wait_for_job(result["jobId"], wait, result, ctx)

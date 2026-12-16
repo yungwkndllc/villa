@@ -90,8 +90,10 @@ QJsonObject AgentBridgeServer::launchFlattenJob(
     QString outputName;
     if (!launch(&error, &outputName)) {
         _activeJobs.remove(QStringLiteral("flatten"));
-        throwCommandLaunchError(error, "Failed to start flatten",
-                                segmentId, "flatten");
+        throwLaunchErrorOrDownload(error, "Failed to start flatten", segmentId, "flatten",
+                                   [this, kind, label, segmentId, launch]() {
+                                       return launchFlattenJob(kind, label, segmentId, launch);
+                                   });
     }
 
     // The job ctor already emitted flattenJobStarted (adopted by

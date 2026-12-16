@@ -435,8 +435,8 @@ QJsonObject AgentBridgeServer::handleTracerRunTrace(const QJsonValue& params)
     CommandLaunchError error;
     if (!handler->startRunTrace(segmentIdQ.toStdString(), rt, &error)) {
         _activeJobs.remove(QStringLiteral("tool"));
-        throwCommandLaunchError(error, "Failed to start Run Trace",
-                                segmentIdQ, "tool");
+        throwLaunchErrorOrDownload(error, "Failed to start Run Trace", segmentIdQ, "tool",
+                                   [this, params]() { return handleTracerRunTrace(params); });
     }
 
     // The traced surfaces' UUIDs arrive with the job's completion.
@@ -530,8 +530,8 @@ QJsonObject AgentBridgeServer::handleRenderTifxyz(const QJsonValue& params)
     if (!handler->startRenderSegment(
             segmentIdQ.toStdString(), rp, &error, &outputDir)) {
         _activeJobs.remove(QStringLiteral("tool"));
-        throwCommandLaunchError(error, "Failed to start render",
-                                segmentIdQ, "tool");
+        throwLaunchErrorOrDownload(error, "Failed to start render", segmentIdQ, "tool",
+                                   [this, params]() { return handleRenderTifxyz(params); });
     }
 
     if (auto it = _activeJobs.find(QStringLiteral("tool")); it != _activeJobs.end()) {

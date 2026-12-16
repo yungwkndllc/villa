@@ -83,6 +83,10 @@ def _strip_none(d: dict[str, Any]) -> dict[str, Any]:
     return {k: v for k, v in d.items() if v is not None}
 
 
+# For calls that first download a remote catalog surface: above the bridge's own
+# 15-minute limit on that (SPEC.md).
+SURFACE_DOWNLOAD_TIMEOUT_S = 910.0
+
 POLL_INTERVAL_S = 1.0
 PROGRESS_REPORT_TIMEOUT_S = 1.0
 

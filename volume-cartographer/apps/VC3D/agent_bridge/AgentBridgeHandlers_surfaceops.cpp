@@ -122,8 +122,8 @@ QJsonObject AgentBridgeServer::handleSegmentReoptimize(const QJsonValue& params)
     CommandLaunchError error;
     if (!handler->startResumeLocalGrowPatch(segmentId.toStdString(), rp, &error)) {
         _activeJobs.remove(QStringLiteral("tool"));
-        throwCommandLaunchError(error, "Failed to start reoptimize",
-                                segmentId, "tool");
+        throwLaunchErrorOrDownload(error, "Failed to start reoptimize", segmentId, "tool",
+                                   [this, params]() { return handleSegmentReoptimize(params); });
     }
 
     // The resumed surface's UUID arrives with the job's completion.
@@ -190,8 +190,8 @@ QJsonObject AgentBridgeServer::handleSegmentRefineAlphaComp(const QJsonValue& pa
     CommandLaunchError error;
     if (!handler->startAlphaCompRefine(segmentId.toStdString(), rp, &error)) {
         _activeJobs.remove(QStringLiteral("tool"));
-        throwCommandLaunchError(error, "Failed to start refinement",
-                                segmentId, "tool");
+        throwLaunchErrorOrDownload(error, "Failed to start refinement", segmentId, "tool",
+                                   [this, params]() { return handleSegmentRefineAlphaComp(params); });
     }
 
     // The refined surface's UUID arrives with the job's completion.

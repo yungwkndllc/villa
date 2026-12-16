@@ -6,11 +6,7 @@ from typing import Any, Literal, Optional, TypedDict
 
 from mcp.server.fastmcp import Context
 
-from ..core import mcp, _call, _wait_for_job, _strip_none
-
-
-# Above the bridge's own 15-minute limit on downloading a remote surface.
-ACTIVATE_TIMEOUT_S = 910.0
+from ..core import SURFACE_DOWNLOAD_TIMEOUT_S, mcp, _call, _wait_for_job, _strip_none
 
 
 class Point3D(TypedDict):
@@ -45,7 +41,7 @@ async def vc3d_activate_segment(segment_id: str) -> dict[str, Any]:
     different surface is activated meanwhile, it stays active and this call
     fails with -32005; retrying is then fast."""
     return await _call(
-        "segments.activate", {"segmentId": segment_id}, timeout=ACTIVATE_TIMEOUT_S)
+        "segments.activate", {"segmentId": segment_id}, timeout=SURFACE_DOWNLOAD_TIMEOUT_S)
 
 
 @mcp.tool()
@@ -271,6 +267,9 @@ async def vc3d_run_trace(
     finished job's output. Rejects remote volumes. Returns {"jobId", "kind":
     "tracer.run_trace", "source": "tool"}.
 
+    A catalog segment whose geometry is still remote is downloaded first, which
+    can take minutes; other tools work meanwhile.
+
     wait: if true (MCP-server-side only), block until the job finishes
     (30-minute cap) and return the terminal job.status inline."""
     result = await _call(
@@ -284,5 +283,6 @@ async def vc3d_run_trace(
                 "outputTag": output_tag,
             }
         ),
+        timeout=SURFACE_DOWNLOAD_TIMEOUT_S,
     )
     return await _wait_for_job(result["jobId"], wait, result, ctx)
