@@ -18,8 +18,13 @@
 extern "C" {
 #include <pastix.h>
 #include <spm.h>
+
+// libs/flatboi/pastix_values.c, compiled into PaStiX.
+pastix_int_t* vc_pastix_value_sources(pastix_data_t* pastix_data, spmatrix_t* spm, pastix_int_t* count);
+double* vc_pastix_load_values(pastix_data_t* pastix_data, const spmatrix_t* spm);
 }
 
+#include <algorithm>
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
@@ -92,6 +97,12 @@ public:
             const int count = CPU_COUNT(&allowed);
             if (count > 0 && (n <= 0 || count < n)) n = count;
         }
+#endif
+#if defined(__APPLE__) && defined(__aarch64__)
+        // Accelerate runs dgemm on a matrix unit that the cores of a cluster
+        // share, and PaStiX's threads then mostly wait for each other's locks:
+        // on an M4 Pro, 8 threads factorize slower than 4.
+        n = std::min(n, 4);
 #endif
         return n > 0 ? n : 1;
     }
@@ -168,6 +179,14 @@ public:
         }
 
         pastix_task_analyze(data_, &spm_);
+
+        // Where each value of L goes in PaStiX's own copy of the matrix.
+        pastix_int_t count = 0;
+        pastix_int_t* sources = vc_pastix_value_sources(data_, &spm_, &count);
+        if (!sources) throw std::runtime_error("Pastix6LLT: PaStiX could not load the matrix");
+        bcsc_src_idx_.resize(count);
+        for (pastix_int_t k = 0; k < count; ++k) bcsc_src_idx_[k] = value_src_idx_[sources[k]];
+        std::free(sources);
         analyzed_ = true;
         if (!logged_threads_) {
             std::cerr << "[pastix] IPARM_THREAD_NBR=" << iparm_[IPARM_THREAD_NBR]
@@ -189,7 +208,18 @@ public:
         for (std::size_t k = 0; k < n; ++k) {
             dst[k] = src[value_src_idx_[k]];
         }
-        pastix_task_numfact(data_, &spm_);
+        // pastix_task_numfact() without its first step, which sorts the
+        // unchanged pattern again.
+        double* loaded = vc_pastix_load_values(data_, &spm_);
+        const auto count = static_cast<std::ptrdiff_t>(bcsc_src_idx_.size());
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static)
+#endif
+        for (std::ptrdiff_t k = 0; k < count; ++k) {
+            loaded[k] = src[bcsc_src_idx_[k]];
+        }
+        pastix_subtask_bcsc2ctab(data_);
+        pastix_subtask_sopalin(data_);
     }
 
     // Not const: mutates pastix internal state (factorization context).
@@ -212,7 +242,8 @@ private:
     pastix_int_t   iparm_[IPARM_SIZE]{};
     double         dparm_[DPARM_SIZE]{};
     spmatrix_t     spm_{};
-    std::vector<int> value_src_idx_;
+    std::vector<int> value_src_idx_;  // spm_ value -> value of L
+    std::vector<int> bcsc_src_idx_;   // value in PaStiX's copy -> value of L
     bool           analyzed_ = false;
     bool           logged_threads_ = false;
     std::vector<int> bindtab_;

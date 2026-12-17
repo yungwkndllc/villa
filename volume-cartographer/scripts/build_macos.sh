@@ -124,6 +124,8 @@ required_formulae=(
   # OpenBLAS provides cblas_* with the legacy ILP32 symbol names PaStiX
   # expects. Accelerate.framework's BLAS hides those symbols when linked
   # with -fuse-ld=lld + thin LTO, so we force PaStiX onto OpenBLAS instead.
+  # flatboi, linked with Apple's ld, still takes cblas_* from Accelerate (see
+  # libs/flatboi/CMakeLists.txt); OpenBLAS then provides only LAPACKE.
   openblas
   # OpenMP runtime. CMake links this formula rather than the copy in the llvm
   # keg, because OpenBLAS already loads it and two copies crash the process.

@@ -97,6 +97,18 @@ if(NOT pastix_POPULATED)
     add_subdirectory(${pastix_SOURCE_DIR} ${pastix_BINARY_DIR})
 endif()
 
+# Part of PaStiX, for its private headers: lets the solver update the values of
+# a matrix without PaStiX sorting the unchanged pattern again.
+target_sources(pastix PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/pastix_values.c")
+
+if(APPLE)
+    # PaStiX's threads make many small BLAS calls at once. Homebrew's OpenBLAS
+    # takes a buffer from one shared table in each call, and the threads spend
+    # most of their time waiting for it. Accelerate has no such table. It must
+    # come before OpenBLAS on the link line, which still provides LAPACKE.
+    target_link_options(pastix INTERFACE "SHELL:-framework Accelerate")
+endif()
+
 set(BUILD_SHARED_LIBS "${_flatboi_saved_bsl}")
 unset(_flatboi_saved_bsl)
 

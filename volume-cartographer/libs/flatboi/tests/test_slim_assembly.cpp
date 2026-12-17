@@ -419,6 +419,41 @@ TEST_CASE("SLIM OBJ comparison rejects missing, invalid and conflicting UVs")
     rejects<std::runtime_error>([&] { vertex_uvs(4, faces, texcoords, faces); }, "nonfinite UV");
 }
 
+#ifdef PASTIX6
+TEST_CASE("PaStiX solver takes new values for a pattern it has already analyzed")
+{
+    // Symmetric and positive definite on a 40 x 30 grid, with values that depend on `seed`.
+    const int width = 40, n = width * 30;
+    const auto matrix = [&](double seed) {
+        std::vector<Eigen::Triplet<double>> entries;
+        for (int i = 0; i < n; ++i) {
+            entries.emplace_back(i, i, 9. + std::sin(seed * (i + 1)));
+            for (int j : {i % width + 1 < width ? i + 1 : n, i + width})
+                if (j < n) {
+                    const double value = -1. - .9 * std::cos(seed * (i + 2 * j));
+                    entries.emplace_back(i, j, value);
+                    entries.emplace_back(j, i, value);
+                }
+        }
+        Eigen::SparseMatrix<double> m(n, n);
+        m.setFromTriplets(entries.begin(), entries.end());
+        return m;
+    };
+    const Eigen::VectorXd rhs = Eigen::VectorXd::LinSpaced(n, -1., 2.);
+    igl::Pastix6LLT reused;
+    reused.analyzePattern(matrix(.3));
+    for (double seed : {.3, 1.7, 2.9}) {
+        const auto m = matrix(seed);
+        reused.factorize(m);
+        const Eigen::VectorXd x = reused.solve(rhs);
+        igl::Pastix6LLT fresh;
+        const Eigen::VectorXd expected = fresh.compute(m).solve(rhs);
+        require((m * x - rhs).norm() <= 1e-12 * rhs.norm(), "Reused solver does not solve the new system");
+        require((x - expected).norm() <= 1e-12 * expected.norm(), "Reused and fresh solvers differ");
+    }
+}
+#endif
+
 #if defined(PASTIX6) && defined(__linux__)
 TEST_CASE("PaStiX default thread count stays within the CPUs the process may use")
 {
