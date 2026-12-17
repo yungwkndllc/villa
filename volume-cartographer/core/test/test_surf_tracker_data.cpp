@@ -294,3 +294,16 @@ TEST_CASE("translate(0,0) is a no-op; non-zero shifts keys")
     CHECK(d.surfsC(cv::Vec2i(3, -2)).count(&qs) == 1);
     CHECK(d.seed_loc == cv::Vec2i(10, 6));
 }
+
+TEST_CASE("SurfTrackerData: lookups keep the surface a patch has built")
+{
+    auto pts = makePlanarGrid(8, 8);
+    QuadSurface patch(pts, cv::Vec2f(1, 1));
+    SurfTrackerData data;
+    data.loc(&patch, {1, 2}) = {3.5, 4.5};
+    const auto built = patch.pointSurface();
+    CHECK(data.valid_int(&patch, {1, 2}));
+    CHECK(cv::norm(data.lookup_int(&patch, {1, 2}) - cv::Vec3d(4.5, 3.5, 1.)) < 1e-5);
+    CHECK(cv::norm(SurfTrackerData::lookup_int_loc(&patch, {2.5f, 1.5f}) - cv::Vec3d(1.5, 2.5, 1.)) < 1e-5);
+    CHECK(patch.pointSurface() == built);
+}

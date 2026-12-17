@@ -4,6 +4,14 @@
 #include <iostream>
 #include <stdexcept>
 
+// The points of `sm`, to read. The non-const accessors drop the surface that
+// pointSurface() keeps, and the next lookup would build it again for the whole
+// patch.
+static const cv::Mat_<cv::Vec3f>& readPoints(const QuadSurface* sm)
+{
+    return *sm->rawPointsPtr();
+}
+
 resId_t::resId_t() : _type(0), _sm(nullptr)
 {
 }
@@ -112,8 +120,7 @@ cv::Vec3d SurfTrackerData::lookup_int(QuadSurface *sm, const cv::Vec2i& p)
     if (it == _data.end())
         throw std::runtime_error("error, lookup failed!");
     cv::Vec2d l = it->second;
-    const auto points = sm->rawPoints();
-    if (!loc_valid(points, l))
+    if (!loc_valid(readPoints(sm), l))
         return {-1, -1, -1};
 
     const float xy[]{float(l[1]), float(l[0])};
@@ -128,8 +135,7 @@ bool SurfTrackerData::valid_int(QuadSurface *sm, const cv::Vec2i& p)
     if (it == _data.end())
         return false;
     cv::Vec2d l = it->second;
-    const auto points = sm->rawPoints();
-    return loc_valid(points, l);
+    return loc_valid(readPoints(sm), l);
 }
 
 cv::Vec3d SurfTrackerData::lookup_int_loc(QuadSurface *sm, const cv::Vec2f& l)
@@ -138,8 +144,7 @@ cv::Vec3d SurfTrackerData::lookup_int_loc(QuadSurface *sm, const cv::Vec2f& l)
         static_cast<double>(l[0]),
         static_cast<double>(l[1])
     };
-    const auto points = sm->rawPoints();
-    if (!loc_valid(points, loc))
+    if (!loc_valid(readPoints(sm), loc))
         return {-1, -1, -1};
 
     const float xy[]{float(l[1]), float(l[0])};
