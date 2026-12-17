@@ -6,6 +6,10 @@
 #include <vc_object_store/objects/ResidentSurface.hpp>
 #include <vc_object_store/objects/ObjectStoreSession.hpp>
 #include <vc_object_store/Uuid.hpp>
+#include <array>
+#include <cmath>
+#include <limits>
+#include <random>
 
 TEST_CASE("displayed surface cuts retain geometry and share draft intersection semantics") {
     vc::geometry::Surface grid{2,2,{1,1},{{0,0,5},{1,0,5},{0,1,5},{1,1,5}}};
@@ -82,4 +86,44 @@ TEST_CASE("warped cells use triangle coordinates, distinct from reader bilinear 
     vcr::grid::Surface reader({reinterpret_cast<const float*>(points.data),2,2,6});
     const float xy[]{0.5f,0.5f}; float xyz[3];reader.pointsAt(xy,1,xyz,nullptr);
     CHECK(xyz[2]==doctest::Approx(0.5f));
+}
+
+TEST_CASE("locateOnGrid finds what an index of the same surface finds") {
+    // A folded sheet, so that queries have several near quads, with holes and edges
+    // that do not fill a tile; a flat strip, whose shared edges give equal distances.
+    std::mt19937 random(7);
+    const auto pick = [&](float low, float high) { return std::uniform_real_distribution<float>(low, high)(random); };
+    cv::Mat_<cv::Vec3f> folded(61, 45), flat(17, 30);
+    for (int r = 0; r < folded.rows; ++r)
+        for (int c = 0; c < folded.cols; ++c)
+            folded(r, c) = {4000.f + 30.f * std::sin(c * .4f), 2000.f + 3.f * r, 900.f + 12.f * std::cos(c * .4f) + .2f * c};
+    for (int k = 0; k < 150; ++k) folded(int(pick(0, 61)), int(pick(0, 45))) = {-1.f, -1.f, -1.f};
+    folded(20, 20)[1] = std::numeric_limits<float>::quiet_NaN();
+    folded(40, 8)[2] = std::numeric_limits<float>::infinity();
+    for (int r = 0; r < flat.rows; ++r)
+        for (int c = 0; c < flat.cols; ++c) flat(r, c) = {float(c), float(r), 5.f};
+    int found = 0;
+    for (const auto& points : {folded, flat}) {
+        auto surface = std::make_shared<QuadSurface>(points.clone(), cv::Vec2f(.5f, .25f));
+        SurfaceQuerySet index;
+        index.rebuild({surface});
+        const bool isFlat = points.cols == flat.cols;
+        for (int k = 0; k < 4000; ++k) {
+            cv::Vec3f at = isFlat ? cv::Vec3f(pick(-3, 33), pick(-3, 20), pick(2, 8))
+                                  : cv::Vec3f(pick(3950, 4050), pick(1990, 2190), pick(870, 930));
+            if (k % 4 == 0) at = {std::round(at[0]), std::round(at[1]), std::round(at[2])};
+            const float tolerance = std::array{0.f, 1.5f, 10.f, 1e6f}[k % 3 == 0 ? 3 : k % 4];
+            const auto expected = index.locate({at, tolerance, {}});
+            const auto hit = vc::object_links::locateOnGrid(points, at, tolerance);
+            REQUIRE(hit.has_value() == expected.has_value());
+            if (!hit) continue;
+            ++found;
+            CHECK(surface->gridToPtr({0, 0}) + cv::Vec3f(hit->grid[0], hit->grid[1], 0) == expected->ptr);
+            CHECK(hit->distance == expected->distance);
+        }
+    }
+    CHECK(found > 1000);
+    CHECK_FALSE(vc::object_links::locateOnGrid(flat, {5, 5, 5}, -1.f));
+    CHECK_FALSE(vc::object_links::locateOnGrid(flat, {5, 5, std::numeric_limits<float>::quiet_NaN()}, 1.f));
+    CHECK_FALSE(vc::object_links::locateOnGrid(flat.rowRange(0, 1), {5, 0, 5}, 1.f));
 }

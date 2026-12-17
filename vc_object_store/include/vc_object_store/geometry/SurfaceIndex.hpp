@@ -6,6 +6,17 @@
 #include <optional>
 #include <unordered_set>
 namespace vc::object_links {
+// A position on an XYZ grid: grid (column, row), its distance, and the quad it lies in.
+struct GridHit {
+    cv::Vec2f grid;
+    float distance;
+    cv::Vec2i cell;
+};
+// The nearest position within `tolerance` of `world`, as SurfaceIndex::locate() finds it
+// on a grid of these points ((-1,-1,-1) and nonfinite ones are invalid), in one pass over
+// them. For one or a few queries, where building an index costs far more than it saves.
+std::optional<GridHit> locateOnGrid(const cv::Mat_<cv::Vec3f>& points, const cv::Vec3f& world, float tolerance);
+
 class SurfaceIndex {
 public:
     using SurfacePtr=std::shared_ptr<SurfaceGrid>;

@@ -659,6 +659,18 @@ std::vector<std::optional<ViewerManager::SurfaceLocation>> ViewerManager::locate
     std::vector<std::optional<SurfaceLocation>> result(points.size());
     if (points.empty()) return result;
     if (!std::isfinite(tolerance) || tolerance < 0) return result;
+    // A pass over the points answers one query in a fraction of the time that indexing
+    // the surface takes; the viewers ask for single points on every camera and mouse move.
+    constexpr size_t kIndexFrom = 8;
+    if (points.size() < kIndexFrom) {
+        const auto* grid = surface.rawPointsPtr();
+        if (!grid || grid->empty()) return result;
+        const cv::Vec3f origin = surface.gridToPtr({0, 0});
+        for (size_t i = 0; i < points.size(); ++i)
+            if (const auto hit = vc::object_links::locateOnGrid(*grid, points[i], tolerance))
+                result[i] = SurfaceLocation{origin + cv::Vec3f(hit->grid[0], hit->grid[1], 0), hit->distance};
+        return result;
+    }
     // Query the displayed geometry, including historical surfaces and drafts.
     // The borrowed identity cannot outlive this call; the index copies its grid.
     SurfaceQuerySet index;
