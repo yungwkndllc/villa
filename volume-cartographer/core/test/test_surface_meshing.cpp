@@ -168,6 +168,31 @@ TEST_CASE("readUvObj reads vertices, UVs and the first three corners of each fac
     CHECK(mesh.faces[2].v[2] == 2);
     CHECK(mesh.faces[2].vt[2] == 0);
 
+    // Lines a plain reading would misread keep the stream's meaning: CRLF
+    // endings, indentation, a sign, inf (not a number to the stream: zeros),
+    // a missing value (zero), "v//n" (n taken as the UV), no final newline.
+    std::ofstream(path, std::ios::binary)
+        << "v 1 2 3\r\n  v\t+1.5 -0 1e-3\r\nv inf 1 2\nv 4 5\n"
+           "vt .5 5.\nvt 0.125 1E1\nvn 0 0 1\no part\ns off\nusemtl m\n   \n"
+           "f 1//3 2//1 3//2\r\nf 1/1 2/2 3/1";
+    UvMesh tricky;
+    REQUIRE(readUvObj(path.string(), tricky));
+    REQUIRE(tricky.vertices.size() == 4);
+    CHECK(tricky.vertices[0] == cv::Vec3f(1.f, 2.f, 3.f));
+    CHECK(tricky.vertices[1] == cv::Vec3f(1.5f, -0.f, 1e-3f));
+    CHECK(tricky.vertices[2] == cv::Vec3f(0.f, 0.f, 0.f));
+    CHECK(tricky.vertices[3] == cv::Vec3f(4.f, 5.f, 0.f));
+    REQUIRE(tricky.uvs.size() == 2);
+    CHECK(tricky.uvs[0] == cv::Vec2f(0.5f, 5.f));
+    CHECK(tricky.uvs[1] == cv::Vec2f(0.125f, 10.f));
+    REQUIRE(tricky.faces.size() == 2);
+    CHECK(tricky.faces[0].v[0] == 0);
+    CHECK(tricky.faces[0].vt[0] == 2);
+    CHECK(tricky.faces[0].vt[1] == 0);
+    CHECK(tricky.faces[0].vt[2] == 1);
+    CHECK(tricky.faces[1].v[2] == 2);
+    CHECK(tricky.faces[1].vt[2] == 0);
+
     std::ofstream(path) << "v 1 2 3\nv 4 5 6\nv 7 8 9\nf 1 2 3\n";
     UvMesh untextured;
     CHECK_FALSE(readUvObj(path.string(), untextured));

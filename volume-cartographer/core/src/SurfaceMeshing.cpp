@@ -4,14 +4,26 @@
 #include "vc/core/util/QuadSurface.hpp"
 
 #include <algorithm>
+#include <cerrno>
+#include <charconv>
+#include <clocale>
 #include <cmath>
+#include <cstdlib>
+#include <cstring>
 #include <fstream>
 #include <iostream>
 #include <limits>
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
+
+#if defined(__APPLE__)
+#include <xlocale.h>
+#elif !defined(_WIN32)
+#include <locale.h>
+#endif
 
 namespace vc::meshing {
 
@@ -110,59 +122,187 @@ LiftedUVs liftGridUVs(const GridMesh& fine, const cv::Mat_<cv::Vec3f>& coarsePoi
     return lifted;
 }
 
+namespace {
+// One line, read as it always has been: the reference for anything the fast
+// path below does not take.
+void parseUvObjLine(const std::string& line, UvMesh& mesh)
+{
+    std::istringstream iss(line);
+    std::string prefix;
+    iss >> prefix;
+
+    if (prefix == "v") {
+        cv::Vec3f v;
+        iss >> v[0] >> v[1] >> v[2];
+        mesh.vertices.push_back(v);
+    }
+    else if (prefix == "vt") {
+        cv::Vec2f uv;
+        iss >> uv[0] >> uv[1];
+        mesh.uvs.push_back(uv);
+    }
+    else if (prefix == "f") {
+        UvFace face;
+        std::string vertex_str;
+        int idx = 0;
+
+        while (iss >> vertex_str && idx < 3) {
+            // Parse vertex/texture/normal indices
+            std::replace(vertex_str.begin(), vertex_str.end(), '/', ' ');
+            std::istringstream viss(vertex_str);
+
+            viss >> face.v[idx];
+            face.v[idx]--; // Convert to 0-based
+
+            if (viss >> face.vt[idx]) {
+                face.vt[idx]--; // Convert to 0-based
+            } else {
+                face.vt[idx] = -1;
+            }
+
+            idx++;
+        }
+
+        if (idx == 3) {
+            mesh.faces.push_back(face);
+        }
+    }
+}
+
+bool objSpace(char c)
+{
+    return c == ' ' || c == '\t' || c == '\r' || c == '\v' || c == '\f';
+}
+
+// The next whitespace-separated token of [at, end), empty at the end.
+std::string_view nextObjToken(const char*& at, const char* end)
+{
+    while (at < end && objSpace(*at)) ++at;
+    const char* start = at;
+    while (at < end && !objSpace(*at)) ++at;
+    return {start, size_t(at - start)};
+}
+
+// A plain decimal number, read with the conversion the stream uses (strtof in
+// the C locale). Anything the stream reads differently (a sign, inf, nan, hex,
+// a token longer than its buffer, a value too small for a normal float, on
+// which it fails) is refused.
+bool plainObjFloat(std::string_view token, float& out)
+{
+    if (token.empty() || token.size() > 24) return false;
+    for (const char c : token)
+        if (!((c >= '0' && c <= '9') || c == '-' || c == '.' || c == 'e' || c == 'E')) return false;
+    char text[32];
+    std::memcpy(text, token.data(), token.size());
+    text[token.size()] = '\0';
+    char* end = nullptr;
+    errno = 0;
+#if defined(_WIN32)
+    static const _locale_t c_locale = _create_locale(LC_ALL, "C");
+    out = _strtof_l(text, &end, c_locale);
+#else
+    static const locale_t c_locale = newlocale(LC_ALL_MASK, "C", nullptr);
+    out = strtof_l(text, &end, c_locale);
+#endif
+    return errno == 0 && end == text + token.size() &&
+           (out == 0.f || std::abs(out) >= std::numeric_limits<float>::min());
+}
+
+bool plainObjInt(std::string_view token, int& out)
+{
+    if (token.empty() || token.size() > 10) return false;
+    const auto [end, ec] = std::from_chars(token.data(), token.data() + token.size(), out);
+    return ec == std::errc() && end == token.data() + token.size();
+}
+
+// Lines without streams: v, vt and f with plain numbers, and every line the
+// stream reading ignores. False: nothing was added, and the line goes to
+// parseUvObjLine.
+bool parseUvObjLineFast(std::string_view line, UvMesh& mesh)
+{
+    const char* at = line.data();
+    const char* end = at + line.size();
+    const auto prefix = nextObjToken(at, end);
+    if (prefix == "v" || prefix == "vt") {
+        const int count = prefix == "v" ? 3 : 2;
+        float values[3];
+        for (int i = 0; i < count; ++i)
+            if (!plainObjFloat(nextObjToken(at, end), values[i])) return false;
+        if (count == 3) mesh.vertices.emplace_back(values[0], values[1], values[2]);
+        else mesh.uvs.emplace_back(values[0], values[1]);
+        return true;
+    }
+    if (prefix == "f") {
+        UvFace face;
+        for (int idx = 0; idx < 3; ++idx) {
+            // "v", "v/t", "v/t/n" or "v//n": the stream reading takes the first
+            // two numbers once slashes are spaces, so "v//n" gives n as t.
+            const auto token = nextObjToken(at, end);
+            std::string_view fields[3];
+            int found = 0;
+            size_t start = 0;
+            for (size_t i = 0; i <= token.size(); ++i) {
+                if (i < token.size() && token[i] != '/') continue;
+                if (i > start) {
+                    if (found == 3) return false;
+                    fields[found++] = token.substr(start, i - start);
+                }
+                start = i + 1;
+            }
+            if (found == 0 || !plainObjInt(fields[0], face.v[idx])) return false;
+            face.v[idx]--;
+            if (found >= 2) {
+                if (!plainObjInt(fields[1], face.vt[idx])) return false;
+                face.vt[idx]--;
+            } else {
+                face.vt[idx] = -1;
+            }
+        }
+        mesh.faces.push_back(face);
+        return true;
+    }
+    // Normals, groups, materials, blank lines: the stream reading ignores every
+    // other first token too.
+    return true;
+}
+} // namespace
+
 bool readUvObj(const std::string& path, UvMesh& mesh)
 {
-    std::ifstream file(path);
+    std::ifstream file(path, std::ios::binary);
     if (!file.is_open()) {
         std::cerr << "Cannot open OBJ file: " << path << std::endl;
         return false;
     }
 
-    std::string line;
-    while (std::getline(file, line)) {
+    // Large blocks, split into lines here: reading a mesh of millions of lines
+    // through a stream per line spent most of an import parsing.
+    constexpr size_t kBlock = size_t(16) << 20;
+    std::string buffer;
+    std::string slow;
+    const auto parseLine = [&](std::string_view line) {
         if (line.empty() || line[0] == '#')
-            continue;
-
-        std::istringstream iss(line);
-        std::string prefix;
-        iss >> prefix;
-
-        if (prefix == "v") {
-            cv::Vec3f v;
-            iss >> v[0] >> v[1] >> v[2];
-            mesh.vertices.push_back(v);
+            return;
+        if (!parseUvObjLineFast(line, mesh)) {
+            slow.assign(line);
+            parseUvObjLine(slow, mesh);
         }
-        else if (prefix == "vt") {
-            cv::Vec2f uv;
-            iss >> uv[0] >> uv[1];
-            mesh.uvs.push_back(uv);
+    };
+    for (;;) {
+        const size_t kept = buffer.size();
+        buffer.resize(kept + kBlock);
+        file.read(buffer.data() + kept, std::streamsize(kBlock));
+        buffer.resize(kept + size_t(file.gcount()));
+        const bool last = !file;
+        size_t start = 0;
+        for (size_t newline; (newline = buffer.find('\n', start)) != std::string::npos; start = newline + 1)
+            parseLine(std::string_view(buffer).substr(start, newline - start));
+        if (last) {
+            if (start < buffer.size())
+                parseLine(std::string_view(buffer).substr(start));
+            break;
         }
-        else if (prefix == "f") {
-            UvFace face;
-            std::string vertex_str;
-            int idx = 0;
-
-            while (iss >> vertex_str && idx < 3) {
-                // Parse vertex/texture/normal indices
-                std::replace(vertex_str.begin(), vertex_str.end(), '/', ' ');
-                std::istringstream viss(vertex_str);
-
-                viss >> face.v[idx];
-                face.v[idx]--; // Convert to 0-based
-
-                if (viss >> face.vt[idx]) {
-                    face.vt[idx]--; // Convert to 0-based
-                } else {
-                    face.vt[idx] = -1;
-                }
-
-                idx++;
-            }
-
-            if (idx == 3) {
-                mesh.faces.push_back(face);
-            }
-        }
+        buffer.erase(0, start);
     }
 
     file.close();
