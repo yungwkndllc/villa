@@ -192,6 +192,14 @@ public:
         }
     }
 
+    // Sampling reads validity, then nx, then ny, each waiting for its chunk: load
+    // the ones no cache holds yet together first.
+    void loadChunksTogether(std::span<const cv::Vec3d> volumePoints) const
+    {
+        const std::array<const LasagnaChannelBinding*, 3> channels{&validity_, &nx_, &ny_};
+        loadLasagnaChunksTogether(channels, volumePoints);
+    }
+
     [[nodiscard]] std::optional<double> sampleWindingDensity(const cv::Vec3d& volumePoint) const
     {
         if (!density_)
@@ -443,6 +451,7 @@ public:
 
     [[nodiscard]] NormalSample sampleNormal(const cv::Vec3d& volumePoint) const
     {
+        loadChunksTogether(std::span(&volumePoint, 1));
         const auto validity = sampleLasagnaChannel(validity_, volumePoint);
         if (!validity.has_value()) {
             return {{0.0, 0.0, 0.0}, false, "missing Lasagna validity sample"};
@@ -463,6 +472,7 @@ public:
 
     [[nodiscard]] NormalSampleWithDerivative sampleNormalWithDerivative(const cv::Vec3d& volumePoint) const
     {
+        loadChunksTogether(std::span(&volumePoint, 1));
         const auto validity = sampleLasagnaChannel(validity_, volumePoint);
         if (!validity.has_value()) {
             return {{{0.0, 0.0, 0.0}, false, "missing Lasagna validity sample"},
@@ -603,6 +613,7 @@ public:
         }
         const size_t workers = normalBatchWorkerCount(volumePoints.size(), parallelThreads);
         const auto start = Clock::now();
+        loadChunksTogether(volumePoints);
         if(pointInterpolation_ && !scalarEquivalent) {
             const std::vector<cv::Vec3f> points(volumePoints.begin(),volumePoints.end());
             sampleLasagnaInterpolatedNormals(regionChannels(),points,maskInvalidCorners_,[&](size_t i,const auto& value){

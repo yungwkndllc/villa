@@ -4162,6 +4162,10 @@ public:
             vc::lasagna::LasagnaCubes presence, nx, ny;
         };
         std::vector<OptionCubes> cubes(optionCount);
+        std::vector<const vc::lasagna::LasagnaChannelBinding*> channels;
+        for (const auto& option : options_)
+            channels.insert(channels.end(), {&option.presence, &option.nx, &option.ny});
+        vc::lasagna::loadLasagnaChunksTogether(channels, volumePoints);
         for (size_t optionIndex = 0; optionIndex < optionCount; ++optionIndex) {
             const auto& option = options_[optionIndex];
             vc::lasagna::readLasagnaCubes(option.presence, volumePoints, cubes[optionIndex].presence);

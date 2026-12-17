@@ -5,12 +5,15 @@
 #include "vc/core/util/PortableTensor.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstring>
 #include <limits>
 #include <mutex>
+#include <set>
 #include <shared_mutex>
 #include <stdexcept>
+#include <thread>
 #include <type_traits>
 #include <unordered_map>
 
@@ -814,6 +817,100 @@ std::optional<cv::Vec3d> interpolateLasagnaCompactTensorCorners(
     const cv::Vec3d& fraction, const std::array<uint8_t, 8>& mask)
 {
     return finalizeLasagnaCompactTensor(accumulateLasagnaCompactTensorCorners(nxValues, nyValues, fraction, mask));
+}
+
+std::vector<vcr::Index> lasagnaChunksAround(
+    const LasagnaChannelBinding& binding,
+    std::span<const cv::Vec3d> volumePoints)
+{
+    if (!binding.array) return {};
+    const auto& chunks = binding.array->spec().chunks;
+    const size_t first = binding.packed ? 1 : 0;
+    std::set<vcr::Index> found;
+    std::array<int64_t, 3> previousLo{-1, -1, -1}, previousHi{-1, -1, -1};
+    for (const auto& volumePoint : volumePoints) {
+        const cv::Vec3d point = volumePoint / binding.spacing;
+        std::array<int64_t, 3> lo{}, hi{};  // chunk indices, ZYX
+        bool inside = true;
+        for (size_t axis = 0; axis < 3 && inside; ++axis) {
+            const double at = point[2 - axis];
+            const auto last = static_cast<int64_t>(binding.shapeZYX[axis]) - 1;
+            if (!std::isfinite(at) || at < -1.0 || at > double(last)) {
+                inside = false;
+                break;
+            }
+            const auto cell = static_cast<int64_t>(std::floor(at));
+            const auto chunk = static_cast<int64_t>(chunks[first + axis]);
+            lo[axis] = std::clamp<int64_t>(cell, 0, last) / chunk;
+            hi[axis] = std::clamp<int64_t>(cell + 1, 0, last) / chunk;
+        }
+        // Neighbouring points mostly reach the chunks the one before them did.
+        if (!inside || (lo == previousLo && hi == previousHi)) continue;
+        previousLo = lo;
+        previousHi = hi;
+        for (auto z = lo[0]; z <= hi[0]; ++z)
+            for (auto y = lo[1]; y <= hi[1]; ++y)
+                for (auto x = lo[2]; x <= hi[2]; ++x) {
+                    vcr::Index index;
+                    if (binding.packed)
+                        index.push_back(static_cast<int64_t>(binding.channelIndex) / chunks[0]);
+                    index.insert(index.end(), {z, y, x});
+                    found.insert(std::move(index));
+                }
+    }
+    return {found.begin(), found.end()};
+}
+
+void loadLasagnaChunksTogether(
+    std::span<const LasagnaChannelBinding* const> bindings,
+    std::span<const cv::Vec3d> volumePoints)
+{
+    // Chunk validity reads the chunks of the array it was derived from, so one
+    // binding per array covers every channel. A computed array (live inference
+    // behind a readiness gate) downloads nothing and is read on the sampling
+    // thread alone.
+    std::vector<const LasagnaChannelBinding*> distinct;
+    for (const auto* binding : bindings) {
+        if (!binding || !binding->array || binding->cuda) continue;
+        const auto& spec = binding->array->spec();
+        if (spec.compute || spec.caller_thread_only) continue;
+        if (std::none_of(distinct.begin(), distinct.end(),
+                [&](const LasagnaChannelBinding* other) { return other->array == binding->array; }))
+            distinct.push_back(binding);
+    }
+    if (distinct.size() < 2 && volumePoints.size() < 2) return;
+    // Chunks this thread found cached a moment ago: a walk asks about the same few
+    // again and again. One evicted since then is loaded on its own, as before.
+    thread_local std::vector<std::pair<const vcr::Array*, vcr::Index>> recentlyCached;
+    constexpr size_t kRecent = 16;
+    std::vector<std::pair<vcr::Array*, vcr::Index>> missing;
+    for (const auto* binding : distinct) {
+        vcr::Array* array = binding->array.get();
+        for (auto& index : lasagnaChunksAround(*binding, volumePoints)) {
+            const auto recent = std::find_if(recentlyCached.begin(), recentlyCached.end(),
+                [&](const auto& entry) { return entry.first == array && entry.second == index; });
+            if (recent != recentlyCached.end()) continue;
+            if (array->cached_chunk(index).first) {
+                if (recentlyCached.size() == kRecent) recentlyCached.erase(recentlyCached.begin());
+                recentlyCached.emplace_back(array, std::move(index));
+            } else {
+                missing.emplace_back(array, std::move(index));
+            }
+        }
+    }
+    if (missing.size() < 2) return;
+    constexpr size_t kMaxLoads = 16;
+    std::atomic<size_t> next{0};
+    const auto load = [&] {
+        for (size_t i; (i = next.fetch_add(1)) < missing.size();) {
+            try { (void)missing[i].first->chunk(missing[i].second); }
+            catch (...) {}  // the read that follows reports it
+        }
+    };
+    std::vector<std::thread> loaders;
+    for (size_t i = 1; i < std::min(missing.size(), kMaxLoads); ++i) loaders.emplace_back(load);
+    load();
+    for (auto& loader : loaders) loader.join();
 }
 
 std::optional<double> sampleLasagnaChannel(

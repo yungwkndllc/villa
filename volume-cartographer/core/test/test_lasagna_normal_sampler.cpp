@@ -492,6 +492,73 @@ TEST_CASE("Interpolated winding samples preserve independent chunk layouts and b
     fs::remove_all(dir);
 }
 
+TEST_CASE("lasagnaChunksAround lists the chunks sampling at the points reads")
+{
+    const auto dir = tmpDir("chunks_around");
+    DirectoryCleanup cleanup{dir};
+    createU8Zarr(dir / "nx.zarr", {64, 64, 64}, {16, 16, 16}, nullptr);
+    writeText(dir / "dataset.lasagna.json", R"({
+        "version": 2,
+        "source_to_base": 2.0,
+        "groups": {"nx_group": {"zarr": "nx.zarr", "scaledown": 1, "channels": ["nx"]}}
+    })");
+    const auto dataset = vc::lasagna::LasagnaDataset::open(dir / "dataset.lasagna.json");
+    auto arrays = vc::lasagna::LasagnaGroupArrays::uncached(dataset);
+    const auto nx = vc::lasagna::bindLasagnaChannel(arrays, "nx");
+    const auto at = [&](double x, double y, double z) { return cv::Vec3d{x, y, z} * nx.spacing; };
+
+    // Cell x 20 has corners at 20 and 21: one chunk on every axis.
+    CHECK(vc::lasagna::lasagnaChunksAround(nx, std::vector{at(20.5, 5.5, 40.5)}) ==
+          std::vector<vcr::Index>{{2, 0, 1}});
+    // Cell x 15 has corners at 15 and 16, across the chunk boundary at 16; repeats
+    // are merged and points outside the grid add nothing.
+    CHECK(vc::lasagna::lasagnaChunksAround(
+              nx, std::vector{at(15.5, 5.5, 40.5), at(20.5, 5.5, 40.5), at(-10.0, 5.0, 5.0)}) ==
+          std::vector<vcr::Index>{{2, 0, 0}, {2, 0, 1}});
+    // At the far edge the corners are clipped to the grid.
+    CHECK(vc::lasagna::lasagnaChunksAround(nx, std::vector{at(63.0, 63.0, 63.0)}) ==
+          std::vector<vcr::Index>{{3, 3, 3}});
+}
+
+TEST_CASE("loadLasagnaChunksTogether caches what sampling reads and changes no value")
+{
+    const auto dir = tmpDir("load_together");
+    DirectoryCleanup cleanup{dir};
+    createConstantChunkedU8Zarr(dir / "validity.zarr", {32, 32, 32}, {16, 16, 16}, 255);
+    createConstantChunkedU8Zarr(dir / "nx.zarr", {32, 32, 32}, {16, 16, 16}, 200);
+    createConstantChunkedU8Zarr(dir / "ny.zarr", {32, 32, 32}, {16, 16, 16}, 90);
+    writeText(dir / "dataset.lasagna.json", R"({
+        "version": 2,
+        "source_to_base": 1.0,
+        "validity_channel": "validity",
+        "groups": {
+            "validity_group": {"zarr": "validity.zarr", "scaledown": 1, "channels": ["validity"]},
+            "nx_group": {"zarr": "nx.zarr", "scaledown": 1, "channels": ["nx"]},
+            "ny_group": {"zarr": "ny.zarr", "scaledown": 1, "channels": ["ny"]}
+        }
+    })");
+    const auto dataset = vc::lasagna::LasagnaDataset::open(dir / "dataset.lasagna.json");
+    vc::lasagna::LasagnaGroupArrays arrays(dataset);
+    const auto validity = vc::lasagna::bindLasagnaChannel(arrays, "validity");
+    const auto nx = vc::lasagna::bindLasagnaChannel(arrays, "nx");
+    const auto ny = vc::lasagna::bindLasagnaChannel(arrays, "ny");
+    const std::vector<cv::Vec3d> points{cv::Vec3d{15.5, 3.0, 3.0} * nx.spacing};
+
+    const std::array<const vc::lasagna::LasagnaChannelBinding*, 3> channels{&validity, &nx, &ny};
+    vc::lasagna::loadLasagnaChunksTogether(channels, points);
+    for (const auto* binding : channels)
+        for (const auto& index : vc::lasagna::lasagnaChunksAround(*binding, points))
+            CHECK(binding->array->cached_chunk(index).first);
+
+    vc::lasagna::LasagnaNormalSampler loaded(dataset);
+    auto fresh = vc::lasagna::LasagnaDataset::open(dir / "dataset.lasagna.json");
+    const auto a = loaded.sampleNormal(points.front());
+    const auto b = vc::lasagna::LasagnaNormalSampler(fresh).sampleNormal(points.front());
+    REQUIRE(a.valid);
+    REQUIRE(b.valid);
+    CHECK(a.normal == b.normal);
+}
+
 TEST_CASE("LasagnaNormalSampler interpolates unoriented normal tensors")
 {
     const auto dir = tmpDir("tensor_interp");

@@ -211,6 +211,20 @@ void readLasagnaCubes(
     const LasagnaChannelBinding& nyBinding,
     const cv::Vec3d& volumePoint, const LasagnaChannelBinding* validity = nullptr);
 
+// The chunk-grid indices of `binding.array` that sampling the channel at these
+// volume points reads: the corners of each point's lattice cell. Sorted, no repeats.
+[[nodiscard]] std::vector<vcr::Index> lasagnaChunksAround(
+    const LasagnaChannelBinding& binding,
+    std::span<const cv::Vec3d> volumePoints);
+
+// Load into the caches, at the same time, the chunks these channels read near
+// these points that no cache holds yet (a remote volume's next region), so the
+// reads that follow, one channel after another, do not each wait for a download.
+// Does nothing when fewer than two are missing; changes no value read.
+void loadLasagnaChunksTogether(
+    std::span<const LasagnaChannelBinding* const> bindings,
+    std::span<const cv::Vec3d> volumePoints);
+
 // Interpolate each component before optional L2 normalization; empty denotes
 // invalid (or normalized zero). With normalize=false retain physical
 // scalar/vector units, including valid zero. With `validity`, corners whose
