@@ -321,7 +321,7 @@ void Surface::pointsAt(const float* xy, std::size_t n, float* xyz, float* normal
     const std::size_t parts = std::clamp<std::size_t>(n / 65536, 1, 64);
     const PointMap g = impl_->map();
     const GridView grid = impl_->view();
-    resamplePool().parallel_for(parts, [&](std::size_t k) {
+    const auto run = [&](std::size_t k) {
         for (std::size_t i = n * k / parts; i < n * (k + 1) / parts; ++i) {
             float step[3];
             auto* du = columnTangents ? columnTangents + i * 3 : nullptr;
@@ -334,7 +334,13 @@ void Surface::pointsAt(const float* xy, std::size_t n, float* xyz, float* normal
             }
             if (normals) std::copy_n(step, 3, normals + i * 3);
         }
-    });
+    };
+    // Solvers look up one point at a time, millions of times: handing a single
+    // part to the pool costs more than the point.
+    if (parts == 1)
+        run(0);
+    else
+        resamplePool().parallel_for(parts, run);
 }
 
 namespace {
