@@ -814,23 +814,28 @@ std::optional<OpenDataVolumeMetadata> OpenDataManifest::volumeMetadataAt(const s
 
 std::shared_ptr<const OpenDataManifest> cachedManifest(const std::filesystem::path& cacheFile)
 {
+    return cachedManifestFile(cacheFile, std::string(kDefaultManifestUrl));
+}
+
+std::shared_ptr<const OpenDataManifest> cachedManifestFile(const std::filesystem::path& file, const std::string& source)
+{
     struct Entry {
         std::uintmax_t size = 0;
         std::filesystem::file_time_type mtime;
         std::shared_ptr<const OpenDataManifest> manifest;
     };
     static std::mutex mutex;
-    static std::map<std::filesystem::path, Entry> entries;
+    static std::map<std::pair<std::filesystem::path, std::string>, Entry> entries;
     std::error_code error;
-    const auto size = std::filesystem::file_size(cacheFile, error);
+    const auto size = std::filesystem::file_size(file, error);
     if (error) return nullptr;
-    const auto mtime = std::filesystem::last_write_time(cacheFile, error);
+    const auto mtime = std::filesystem::last_write_time(file, error);
     if (error) return nullptr;
     std::lock_guard lock(mutex);
-    auto& entry = entries[cacheFile];
+    auto& entry = entries[{file, source}];
     if (!entry.manifest || entry.size != size || entry.mtime != mtime) {
         try {
-            entry.manifest = std::make_shared<const OpenDataManifest>(loadOpenDataManifestFile(cacheFile, std::string(kDefaultManifestUrl)));
+            entry.manifest = std::make_shared<const OpenDataManifest>(loadOpenDataManifestFile(file, source));
         } catch (const std::exception&) {
             entry.manifest.reset();
         }

@@ -71,7 +71,9 @@ CatalogLoadResult loadCatalog(const std::string& source,const CatalogLoadOptions
     const auto infoPath=utf8String(options.cacheFile)+".info.json";
     if(!options.cacheFile.empty())try {
         info=nlohmann::json::parse(readCatalogFile(utf8Path(infoPath)));
-        if(info.value("source",std::string{})==source)cached=loadOpenDataManifestFile(options.cacheFile,source);
+        // Through cachedManifest's parse, which readers of the cache file share.
+        if(info.value("source",std::string{})==source)
+            if(const auto shared=cachedManifestFile(options.cacheFile,source))cached=*shared;
     }catch(const std::exception&){}
     if(cached&&!options.refresh&&now-info.value("checked_at",0.)<options.maxAgeSeconds)return {*cached,true,true,{}};
     try {

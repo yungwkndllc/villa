@@ -109,6 +109,15 @@ int main()
         loaded = loadCatalog(url, {written});
         require(loaded.onDisk && loaded.fromCache && server->requests == asked, "a fresh cache is on disk");
 
+        // The loader and readers of the cache file share one parse; a rewritten file is read again.
+        std::ofstream(written) << manifestNaming("Rewritten");
+        loaded = loadCatalog(url, {written});
+        require(names(&loaded.manifest, "Rewritten") && names(cachedManifest(written).get(), "Rewritten"),
+                "a rewritten cache file is read again");
+        std::ofstream(written) << manifestNaming("Live");
+        loaded = loadCatalog(url, {written});
+        require(names(&loaded.manifest, "Live") && names(cachedManifest(written).get(), "Live"), "and again");
+
         // A cache that cannot be written: the download is returned, but it is not on disk.
         const auto notADirectory = root / "file";
         std::ofstream(notADirectory) << "";
