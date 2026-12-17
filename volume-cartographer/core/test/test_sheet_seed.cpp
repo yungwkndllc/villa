@@ -1,5 +1,8 @@
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include <array>
+#include <algorithm>
 #include <doctest/doctest.h>
+#include "vc/core/util/SheetNormalField.hpp"
 #include "vc/core/util/SheetSeed.hpp"
 #include <limits>
 
@@ -195,4 +198,43 @@ TEST_CASE("front spacing remains fixed when normals disappear after a curve")
             CHECK(std::abs(cv::norm(points[row * walk.cells + k] - points[row * walk.cells + k - 1]) - 4) < 1e-5);
     walk.steps[0] = {0, 0, 0};
     CHECK_THROWS(walkSheetStrip(walk, normal, points, 2));
+}
+
+TEST_CASE("sheetWalkChunks lists the chunks a straight walk reads")
+{
+    using Key = std::array<std::int64_t, 3>;
+    const Key shape{700, 900, 2000}, chunk{128, 64, 100};
+    vc::sheet::SheetWalk walk;
+    walk.cells = 6;
+    for (int line = 0; line < 5; ++line) {
+        walk.origins.emplace_back(300.f, 400.f + 20 * line, 350.f);
+        walk.steps.emplace_back(19.f, 3.f, -5.f);
+    }
+    const auto chunks = vc::sheet::sheetWalkChunks(walk, shape, chunk);
+    CHECK(std::is_sorted(chunks.begin(), chunks.end()));
+    const auto listed = [&](const std::vector<Key>& in, const cv::Vec3f& p) {
+        const Key key{std::int64_t(p[2]) / chunk[0], std::int64_t(p[1]) / chunk[1], std::int64_t(p[0]) / chunk[2]};
+        return std::binary_search(in.begin(), in.end(), key);
+    };
+    // A normal reads the 109 voxel cube around its position.
+    for (std::size_t line = 0; line < walk.origins.size(); ++line)
+        for (int k = 0; k < walk.cells; ++k)
+            for (int corner = 0; corner < 8; ++corner) {
+                const cv::Vec3f offset(corner & 1 ? 54.f : -54.f, corner & 2 ? 54.f : -54.f, corner & 4 ? 54.f : -54.f);
+                CHECK(listed(chunks, walk.origins[line] + walk.steps[line] * (k + .5f) + offset));
+            }
+    CHECK_FALSE(listed(chunks, {700.f, 440.f, 350.f}));
+
+    // A long walk is listed for 512 voxels, and lines without a direction or outside the volume not at all.
+    walk.origins = {{100.f, 400.f, 350.f}};
+    walk.steps = {{20.f, 0.f, 0.f}};
+    walk.cells = 90;
+    const auto far = vc::sheet::sheetWalkChunks(walk, shape, chunk);
+    CHECK(listed(far, {600.f, 400.f, 350.f}));
+    CHECK_FALSE(listed(far, {900.f, 400.f, 350.f}));
+    walk.steps = {{0.f, 0.f, 0.f}};
+    CHECK(vc::sheet::sheetWalkChunks(walk, shape, chunk).empty());
+    walk.origins = {{-500.f, 400.f, 350.f}};
+    walk.steps = {{-20.f, 0.f, 0.f}};
+    CHECK(vc::sheet::sheetWalkChunks(walk, shape, chunk).empty());
 }

@@ -1,6 +1,7 @@
 #include "vc/core/util/SheetNormalField.hpp"
 
 #include <vc_reader/array.hpp>
+#include <vc_reader/cache.hpp>
 
 // Header-only CPU implementation shared with vc_reader's Python sheet_normals.
 #include <vc_reader/native/sheet_normal/normal.hpp>
@@ -8,6 +9,7 @@
 #include <algorithm>
 #include <cmath>
 #include <memory>
+#include <set>
 #include <stdexcept>
 #include <vector>
 
@@ -106,3 +108,46 @@ std::optional<cv::Vec3f> SheetNormalField::normalAt(const cv::Vec3f& world, bool
     }
     return result;
 }
+
+namespace vc::sheet {
+std::vector<std::array<std::int64_t, 3>> sheetWalkChunks(const SheetWalk& walk,
+                                                         const std::array<std::int64_t, 3>& shape,
+                                                         const std::array<std::int64_t, 3>& chunk)
+{
+    constexpr double maxReach = 512;
+    constexpr double half = kHalf + 2; // the patch, with its centre rounded to the 3 voxel lattice
+    std::set<std::array<std::int64_t, 3>> found;
+    const auto add = [&](const cv::Vec3d& p) {
+        std::array<std::int64_t, 3> lo, hi;
+        for (int axis = 0; axis < 3; ++axis) {
+            const double at = p[2 - axis]; // points are XYZ
+            if (!std::isfinite(at) || at + half < 0 || at - half >= double(shape[axis])) return;
+            lo[axis] = std::max<std::int64_t>(0, std::int64_t(std::floor(at - half))) / chunk[axis];
+            hi[axis] = std::min<std::int64_t>(shape[axis] - 1, std::int64_t(std::ceil(at + half))) / chunk[axis];
+        }
+        for (auto z = lo[0]; z <= hi[0]; ++z)
+            for (auto y = lo[1]; y <= hi[1]; ++y)
+                for (auto x = lo[2]; x <= hi[2]; ++x) found.insert({z, y, x});
+    };
+    for (std::size_t line = 0; line < walk.origins.size() && line < walk.steps.size(); ++line) {
+        const cv::Vec3d origin(walk.origins[line]), step(walk.steps[line]);
+        const double length = cv::norm(step);
+        if (!std::isfinite(length) || length <= 0) continue;
+        // Half steps: where the walk asks for normals. Two lie less than a patch apart
+        // unless the step is longer than one.
+        for (int k = 0; k <= 2 * walk.cells && k * length / 2 <= maxReach; ++k) add(origin + step * (k / 2.));
+    }
+    return {found.begin(), found.end()};
+}
+
+void prefetchSheetWalk(vcr::Array& volume, const SheetWalk& walk)
+{
+    if (!volume.remote() || volume.ndim() != 3) return;
+    const auto& shape = volume.spec().shape;
+    const auto& chunk = volume.spec().chunks;
+    std::vector<vcr::Index> chunks;
+    for (const auto& at : sheetWalkChunks(walk, {shape[0], shape[1], shape[2]}, {chunk[0], chunk[1], chunk[2]}))
+        chunks.emplace_back(at.begin(), at.end());
+    (void)vcr::cache::prefill(volume, chunks);
+}
+} // namespace vc::sheet

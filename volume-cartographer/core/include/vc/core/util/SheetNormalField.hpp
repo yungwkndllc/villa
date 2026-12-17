@@ -2,12 +2,16 @@
 
 #include <opencv2/core.hpp>
 
+#include "vc/core/util/SheetWalk.hpp"
+
 #include <array>
+#include <cstdint>
 #include <map>
 #include <deque>
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <vector>
 
 namespace vcr { class Array; }
 namespace vcr::sheet_normal { struct CpuPatch; }
@@ -42,3 +46,16 @@ private:
     std::map<std::array<int, 3>, std::shared_ptr<const vcr::sheet_normal::CpuPatch>> _patchCache;
     std::deque<std::array<int, 3>> _patchOrder;
 };
+
+namespace vc::sheet {
+// The chunks (ZYX grid indices, in order) of a volume of this ZYX shape and chunk
+// size that the normals of `walk` read while its lines keep their first direction.
+// Sheets bend, so a line is followed for at most 512 voxels.
+std::vector<std::array<std::int64_t, 3>> sheetWalkChunks(const SheetWalk& walk,
+                                                         const std::array<std::int64_t, 3>& shape,
+                                                         const std::array<std::int64_t, 3>& chunk);
+// Downloads those chunks of a remote volume together. The walk asks for them a row at
+// a time, and neighbouring lines wait for the same few. Changes no result: the walk
+// still reads any other chunk itself, and reports a failed download when it needs it.
+void prefetchSheetWalk(vcr::Array& volume, const SheetWalk& walk);
+} // namespace vc::sheet

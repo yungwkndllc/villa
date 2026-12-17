@@ -3,6 +3,7 @@
 #include "ThinPlateSpline3d.hpp"
 #include "vc/core/util/FoldBridgeWalk.hpp"
 #include "vc/core/util/QuadSurface.hpp"
+#include "vc/core/util/SheetNormalField.hpp"
 
 #include "vc/core/util/PlaneSurface.hpp"
 
@@ -1308,6 +1309,8 @@ std::vector<bool> ManualAddTool::walkSheetExtension(const SheetWalk& walk,
         throw std::invalid_argument("Sheet growth edge and grid dimensions disagree.");
     if (walk.options.mode == SheetWalkMode::FoldBridge && !volume)
         throw std::invalid_argument("FoldBridge sheet walk requires a 3D uint8 volume.");
+    if (walk.options.mode != SheetWalkMode::FoldBridge && volume)
+        vc::sheet::prefetchSheetWalk(*volume, walk);
     // Use byte-granular storage so concurrent strip workers never race on bit-packed std::vector<bool>.
     std::vector<std::uint8_t> untracedBytes(guess.size(), 0);
     // Split the edge into coherent strips (runs of grid-adjacent vertices).
