@@ -203,6 +203,21 @@ int main()
         CHECK(tifxyz::read(path.string()).xyz() == surface.xyz());
         CHECK(fs::exists(path / "x.tif"));
     }
+    // x, y and z open together; with two missing, the error names the first in x, y, z order.
+    {
+        const auto path = root / "missing";
+        auto surface = plane(4, 5, 1, "m");
+        tifxyz::write(path, surface);
+        fs::remove(path / "y.tif");
+        fs::remove(path / "z.tif");
+        std::string message;
+        try {
+            (void)tifxyz::read(path.string());
+        } catch (const std::exception& e) {
+            message = e.what();
+        }
+        CHECK(message.find("y.tif") != std::string::npos && message.find("z.tif") == std::string::npos);
+    }
     // Validity: mask, negative and non-finite coordinates; all three coordinates of a missing vertex are -1.
     {
         std::vector<float> xyz(4 * 3, 5.f);

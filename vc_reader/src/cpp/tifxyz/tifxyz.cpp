@@ -11,6 +11,7 @@
 #include "../element_type.hpp"
 #include "../rounding.hpp"
 #include "../platform_io.hpp"
+#include "../thread_pool.hpp"
 
 #ifdef _WIN32
 #include <process.h>
@@ -22,6 +23,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <exception>
 #include <fstream>
 #include <limits>
 #include <mutex>
@@ -182,8 +184,19 @@ Reader::Reader(std::string location, bool useMask, sources::SourceReader::Settin
     if (!settings.options) settings.options = sources::defaultOptions();
     s.metadata = readMetadata(s.location, settings.options);
     const char* names[3]{"x.tif", "y.tif", "z.tif"};
+    // The three opens are independent, and each may download or hash its whole file:
+    // run them together. The first file's error in x, y, z order is the one reported.
+    std::exception_ptr errors[3];
+    samplingPool().parallel_for(3, [&](std::size_t a) {
+        try {
+            s.xyz[a] = openImage(child(s.location, names[a]), "scalar", {"y", "x"}, settings);
+        } catch (...) {
+            errors[a] = std::current_exception();
+        }
+    });
+    for (const auto& error : errors)
+        if (error) std::rethrow_exception(error);
     for (std::size_t a = 0; a < 3; ++a) {
-        s.xyz[a] = openImage(child(s.location, names[a]), "scalar", {"y", "x"}, settings);
         const auto& shape = s.xyz[a]->shape();
         if (!a) s.shape = {shape[0], shape[1]};
         else if (shape[0] != s.shape[0] || shape[1] != s.shape[1]) bad(s.location + ": tifxyz coordinates require matching YX grids");
