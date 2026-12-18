@@ -61,11 +61,10 @@ std::string readCatalogFile(const std::filesystem::path& path) {
     if(!in.eof())throw std::runtime_error("cannot read catalog: "+utf8String(path));
     return decode(std::move(body));
 }
-CatalogLoadResult loadCatalog(const std::string& source,const CatalogLoadOptions& options) {
-    if(!source.starts_with("https://")&&!source.starts_with("http://"))return {loadOpenDataManifestFile(utf8Path(source)),false,false,{}};
+SharedCatalogLoad loadCatalogShared(const std::string& source,const CatalogLoadOptions& options) {
     static std::mutex cacheMutex;
     std::lock_guard lock(cacheMutex);
-    std::optional<OpenDataManifest> cached;
+    std::shared_ptr<const OpenDataManifest> cached;
     nlohmann::json info=nlohmann::json::object();
     const auto now=std::chrono::duration<double>(std::chrono::system_clock::now().time_since_epoch()).count();
     const auto infoPath=utf8String(options.cacheFile)+".info.json";
@@ -73,13 +72,13 @@ CatalogLoadResult loadCatalog(const std::string& source,const CatalogLoadOptions
         info=nlohmann::json::parse(readCatalogFile(utf8Path(infoPath)));
         // Through cachedManifest's parse, which readers of the cache file share.
         if(info.value("source",std::string{})==source)
-            if(const auto shared=cachedManifestFile(options.cacheFile,source))cached=*shared;
+            cached=cachedManifestFile(options.cacheFile,source);
     }catch(const std::exception&){}
-    if(cached&&!options.refresh&&now-info.value("checked_at",0.)<options.maxAgeSeconds)return {*cached,true,true,{}};
+    if(cached&&!options.refresh&&now-info.value("checked_at",0.)<options.maxAgeSeconds)return {cached,true,true,{}};
     try {
         auto [body,response]=request(source,cached?info.value("etag",std::string{}):std::string{},options.timeoutSeconds);
         if(response.status==304&&!cached)throw std::runtime_error("catalog returned 304 without cached content");
-        auto manifest=response.status==304?*cached:parseOpenDataManifest(body,source);
+        auto manifest=response.status==304?cached:std::make_shared<const OpenDataManifest>(parseOpenDataManifest(body,source));
         std::string warning;
         // A 304 confirms the body already in the cache file.
         bool onDisk=response.status==304;
@@ -94,6 +93,11 @@ CatalogLoadResult loadCatalog(const std::string& source,const CatalogLoadOptions
             atomic_write(infoPath, reinterpret_cast<const std::uint8_t*>(infoText.data()), infoText.size());
         }catch(const std::exception& e){if(cached&&!onDisk)throw;warning=std::string("catalog not cached: ")+e.what();}
         return {std::move(manifest),response.status==304,onDisk,std::move(warning)};
-    }catch(const std::exception& e){if(cached)return {*cached,true,true,e.what()};throw;}
+    }catch(const std::exception& e){if(cached)return {cached,true,true,e.what()};throw;}
+}
+CatalogLoadResult loadCatalog(const std::string& source,const CatalogLoadOptions& options) {
+    if(!source.starts_with("https://")&&!source.starts_with("http://"))return {loadOpenDataManifestFile(utf8Path(source)),false,false,{}};
+    auto loaded=loadCatalogShared(source,options);
+    return {*loaded.manifest,loaded.fromCache,loaded.onDisk,std::move(loaded.warning)};
 }
 }
