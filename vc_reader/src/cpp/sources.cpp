@@ -962,6 +962,27 @@ void pythonFloat(double value, std::string& out)
     out += std::to_string(magnitude);
 }
 
+// A string as json(text).dump(-1, ' ', true) writes it. Printable ASCII needs only its
+// quotes and backslashes escaped, so it is copied in runs; any other byte takes
+// nlohmann's path.
+void pythonString(const std::string& text, std::string& out)
+{
+    for (const unsigned char c : text)
+        if (c < 0x20 || c > 0x7e) {
+            out += json(text).dump(-1, ' ', true);
+            return;
+        }
+    out += '"';
+    std::size_t start = 0;
+    for (std::size_t at; (at = text.find_first_of("\"\\", start)) != std::string::npos; start = at + 1) {
+        out.append(text, start, at - start);
+        out += '\\';
+        out += text[at];
+    }
+    out.append(text, start);
+    out += '"';
+}
+
 void pythonJson(const json& value, std::string& out, Sha256& hash)
 {
     if (out.size() > (1u << 16)) {
@@ -975,7 +996,7 @@ void pythonJson(const json& value, std::string& out, Sha256& hash)
         for (const auto& item : value.items()) {  // std::map: sorted by UTF-8 bytes, which is code point order
             if (!first) out += ',';
             first = false;
-            out += json(item.key()).dump(-1, ' ', true);
+            pythonString(item.key(), out);
             out += ':';
             pythonJson(item.value(), out, hash);
         }
@@ -995,6 +1016,21 @@ void pythonJson(const json& value, std::string& out, Sha256& hash)
     }
     case json::value_t::number_float:
         pythonFloat(value.get<double>(), out);
+        break;
+    case json::value_t::string:
+        pythonString(value.get_ref<const std::string&>(), out);
+        break;
+    case json::value_t::number_integer:
+        out += std::to_string(value.get<std::int64_t>());
+        break;
+    case json::value_t::number_unsigned:
+        out += std::to_string(value.get<std::uint64_t>());
+        break;
+    case json::value_t::boolean:
+        out += value.get<bool>() ? "true" : "false";
+        break;
+    case json::value_t::null:
+        out += "null";
         break;
     default:
         out += value.dump(-1, ' ', true);

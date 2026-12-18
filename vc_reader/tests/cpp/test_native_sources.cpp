@@ -103,6 +103,9 @@ void testSnapshot()
     // Pinned from Python: json.dumps(value, sort_keys=True, separators=(',', ':'), ensure_ascii=True).
     const json value = json::parse(R"({"é":"ü☃\n","values":[1.0,1e15,1e16,1.5e-05,0.0001,123456.789,-2,9223372036854775808,true,null],"a":0.1})");
     require(snapshotSha256(value) == "c016e7ecb8f2f326071704f6b9752633facb81f3ba73275db68b4ccd8a3170f0", "digest");
+    // Escapes in ASCII keys and strings, DEL, control characters, empty strings and false.
+    const json escapes = json::parse(R"({"q\"k\\":"a\"b\\c","del":"\u007f","tab":"x\ty","ctl":"\u0001","":"","t":[false,-0,"~ !"]})");
+    require(snapshotSha256(escapes) == "a7174d6ac6446ed545b81aefedcdb780cf4de7bd4842c4727dcda9dac25e9809", "escaped digest");
 }
 
 void testIndex()
