@@ -802,6 +802,21 @@ void durableWrites(const fs::path& root)
             "temporary names are .tmp.<process>.<thread>: " + temporary);
 }
 
+void hashesNistVectors()
+{
+    // FIPS 180-2 examples; the million bytes go in uneven pieces, so updates split and join blocks.
+    require(vcr::to_hex(vcr::Sha256::of("")) == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855", "SHA-256 empty");
+    require(vcr::to_hex(vcr::Sha256::of("abc")) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad", "SHA-256 abc");
+    require(vcr::to_hex(vcr::Sha256::of("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq")) ==
+                "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1",
+            "SHA-256 two blocks");
+    const std::string a(1000000, 'a');
+    vcr::Sha256 hash;
+    for (std::size_t at = 0, step = 1; at < a.size(); at += step, step = step * 3 + 1)
+        hash.update(a.data() + at, std::min(step, a.size() - at));
+    require(vcr::to_hex(hash.finish()) == "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0", "SHA-256 million a");
+}
+
 void signsAwsPutExample()
 {
     const vcr::S3Key key{"AKIAIOSFODNN7EXAMPLE", "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY", "", "us-east-1"};
@@ -853,6 +868,7 @@ int main()
             editing(dir, version);
             mutableChunks(dir, version);
         }
+        hashesNistVectors();
         signsAwsPutExample();
         signsAwsGetExampleWithARange();
         durableWrites(root);

@@ -12,6 +12,11 @@
 #include <utility>
 #include <vector>
 
+#if defined(__aarch64__) && defined(__ARM_FEATURE_SHA2)
+#include <arm_neon.h>
+#define VCR_SHA256_ARM 1
+#endif
+
 namespace vcr {
 
 class Sha256 {
@@ -30,11 +35,15 @@ public:
             n -= take;
             if (used_ < sizeof buf_)
                 return;
-            block(buf_);
+            blocks(buf_, 1);
             used_ = 0;
         }
-        for (; n >= sizeof buf_; p += sizeof buf_, n -= sizeof buf_)
-            block(p);
+        const std::size_t whole = n / sizeof buf_;
+        if (whole) {
+            blocks(p, whole);
+            p += whole * sizeof buf_;
+            n -= whole * sizeof buf_;
+        }
         std::memcpy(buf_, p, n);
         used_ = n;
     }
@@ -70,17 +79,53 @@ public:
 private:
     static std::uint32_t rotr(std::uint32_t x, int n) { return (x >> n) | (x << (32 - n)); }
 
+    static constexpr std::uint32_t k[64] = {
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+        0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+        0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+        0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+        0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+        0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+        0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2};
+
+#ifdef VCR_SHA256_ARM
+    // The ARMv8 SHA-256 instructions run the same rounds as block() below, four at a time.
+    void blocks(const std::uint8_t* p, std::size_t count)
+    {
+        uint32x4_t abcd = vld1q_u32(h_);
+        uint32x4_t efgh = vld1q_u32(h_ + 4);
+        for (; count; --count, p += 64) {
+            uint32x4_t w[4];
+            for (int i = 0; i < 4; ++i)
+                w[i] = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(p + 16 * i)));
+            const uint32x4_t abcd0 = abcd;
+            const uint32x4_t efgh0 = efgh;
+            for (int r = 0; r < 16; ++r) {
+                uint32x4_t& cur = w[r & 3];
+                const uint32x4_t wk = vaddq_u32(cur, vld1q_u32(k + 4 * r));
+                if (r < 12)
+                    cur = vsha256su1q_u32(vsha256su0q_u32(cur, w[(r + 1) & 3]), w[(r + 2) & 3], w[(r + 3) & 3]);
+                const uint32x4_t previous = abcd;
+                abcd = vsha256hq_u32(abcd, efgh, wk);
+                efgh = vsha256h2q_u32(efgh, previous, wk);
+            }
+            abcd = vaddq_u32(abcd, abcd0);
+            efgh = vaddq_u32(efgh, efgh0);
+        }
+        vst1q_u32(h_, abcd);
+        vst1q_u32(h_ + 4, efgh);
+    }
+#else
+    void blocks(const std::uint8_t* p, std::size_t count)
+    {
+        for (; count; --count, p += 64)
+            block(p);
+    }
+#endif
+
     void block(const std::uint8_t* p)
     {
-        static constexpr std::uint32_t k[64] = {
-            0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
-            0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
-            0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
-            0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
-            0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
-            0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
-            0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
-            0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2};
         std::uint32_t w[64];
         for (int i = 0; i < 16; ++i)
             w[i] = std::uint32_t(p[4 * i]) << 24 | std::uint32_t(p[4 * i + 1]) << 16 |
