@@ -109,13 +109,21 @@ install(TARGETS vc_lasagna_amgx
     RUNTIME DESTINATION .
 )
 
-# The modules link vc_reader's shared native library, found through $ORIGIN.
+# The modules link vc_reader's shared native, catalog and SFTP libraries, found through $ORIGIN.
 if(TARGET vc_reader_native)
     get_target_property(_vc_reader_native_type vc_reader_native TYPE)
     if(_vc_reader_native_type STREQUAL "SHARED_LIBRARY")
         install(TARGETS vc_reader_native LIBRARY DESTINATION . RUNTIME DESTINATION .)
     endif()
 endif()
+foreach(_vc_reader_lib IN ITEMS vc_reader_catalog vc_reader_sftp)
+    if(TARGET ${_vc_reader_lib})
+        get_target_property(_vc_reader_lib_type ${_vc_reader_lib} TYPE)
+        if(_vc_reader_lib_type STREQUAL "SHARED_LIBRARY")
+            install(TARGETS ${_vc_reader_lib} LIBRARY DESTINATION . RUNTIME DESTINATION .)
+        endif()
+    endif()
+endforeach()
 
 install(TARGETS vc_core vc_lasagna vc_fiber_tracer
     LIBRARY DESTINATION .

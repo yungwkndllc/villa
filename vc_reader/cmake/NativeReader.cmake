@@ -28,14 +28,6 @@ endif()
 if(TARGET vc_delta3d)
     set_target_properties(vc_delta3d PROPERTIES POSITION_INDEPENDENT_CODE ON)
 endif()
-# Embedding builds (the object store's Python module) link the reader statically so
-# the module carries no shared library of its own to install. So do builds for the
-# Microsoft linker by default: its DLLs export only annotated symbols, and the reader has none.
-set(_vc_reader_shared_default ON)
-if(MSVC)
-    set(_vc_reader_shared_default OFF)
-endif()
-option(VC_READER_SHARED_READER "Build the native reader as a shared library" ${_vc_reader_shared_default})
 if(VC_READER_SHARED_READER)
     add_library(vc_reader_native SHARED)
 else()
@@ -92,7 +84,9 @@ target_include_directories(vc_reader_native PUBLIC
     $<INSTALL_INTERFACE:include>)
 target_link_libraries(vc_reader_native PUBLIC vc_reader::thinning vc_reader::headers CURL::libcurl PkgConfig::BLOSC PkgConfig::BLOSC2 PkgConfig::ZSTD PkgConfig::LZ4
     SQLite::SQLite3 vc_delta3d::vc_delta3d ZLIB::ZLIB vc_reader::volcomp vc_reader::sftp Threads::Threads nlohmann_json::nlohmann_json
-    PRIVATE vc_reader::catalog TIFF::TIFF PNG::PNG JPEG::JPEG)
+    # The reader's headers declare functions the catalog defines (zarr::diskBudget).
+    vc_reader::catalog
+    PRIVATE TIFF::TIFF PNG::PNG JPEG::JPEG)
 
 
 if(VC_READER_ENABLE_CUDA)

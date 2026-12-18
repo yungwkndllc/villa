@@ -48,11 +48,29 @@ add_subdirectory(third_party/volcomp)
 find_package(CURL 7.65 REQUIRED)
 find_package(ZLIB REQUIRED)
 find_package(SQLite3 3.24 REQUIRED)
+# Embedding builds (the object store's Python module) link the reader statically so
+# the module carries no shared library of its own to install. So do builds for the
+# Microsoft linker by default: its DLLs export only annotated symbols, and the reader has none.
+set(_vc_reader_shared_default ON)
+if(MSVC)
+    set(_vc_reader_shared_default OFF)
+endif()
+option(VC_READER_SHARED_READER "Build the native reader as a shared library" ${_vc_reader_shared_default})
+# The catalog keeps process-wide state (the manifest cache, the directory publication
+# locks, the disk budget), as SFTP keeps its authenticator. With a shared reader both
+# are shared too, so the reader and every library linking them have one copy of each.
+if(VC_READER_BUILD_READER AND VC_READER_SHARED_READER)
+    set(_vc_reader_catalog_type SHARED)
+else()
+    set(_vc_reader_catalog_type STATIC)
+endif()
 # SFTP v3 client over the system OpenSSH program. Shared on Windows so that one
 # process-wide authenticator is seen by every DLL that links it.
-if(WIN32)
+if(WIN32 OR _vc_reader_catalog_type STREQUAL "SHARED")
     add_library(vc_reader_sftp SHARED src/cpp/sftp/sftp.cpp src/cpp/sftp/ssh_process.cpp src/cpp/sftp/fetch.cpp)
-    set_target_properties(vc_reader_sftp PROPERTIES WINDOWS_EXPORT_ALL_SYMBOLS ON)
+    if(WIN32)
+        set_target_properties(vc_reader_sftp PROPERTIES WINDOWS_EXPORT_ALL_SYMBOLS ON)
+    endif()
 else()
     add_library(vc_reader_sftp STATIC src/cpp/sftp/sftp.cpp src/cpp/sftp/ssh_process.cpp src/cpp/sftp/fetch.cpp)
 endif()
@@ -63,10 +81,13 @@ if(WIN32)
     target_link_libraries(vc_reader_sftp PRIVATE ws2_32)
 endif()
 target_compile_features(vc_reader_sftp PUBLIC cxx_std_20)
-add_library(vc_reader_catalog STATIC src/cpp/catalog.cpp src/cpp/catalog_io.cpp src/cpp/registrations.cpp src/cpp/platform_io.cpp
+add_library(vc_reader_catalog ${_vc_reader_catalog_type} src/cpp/catalog.cpp src/cpp/catalog_io.cpp src/cpp/registrations.cpp src/cpp/platform_io.cpp
     src/cpp/publication.cpp src/cpp/disk_budget.cpp src/cpp/s3_listing.cpp src/cpp/sources.cpp src/cpp/browsing.cpp src/cpp/http_session.cpp)
 add_library(vc_reader::catalog ALIAS vc_reader_catalog)
 set_target_properties(vc_reader_catalog PROPERTIES EXPORT_NAME catalog POSITION_INDEPENDENT_CODE ON AUTOMOC OFF AUTOUIC OFF)
+if(WIN32 AND _vc_reader_catalog_type STREQUAL "SHARED")
+    set_target_properties(vc_reader_catalog PROPERTIES WINDOWS_EXPORT_ALL_SYMBOLS ON)
+endif()
 target_link_libraries(vc_reader_catalog PUBLIC vc_reader::headers vc_reader::sftp nlohmann_json::nlohmann_json PRIVATE CURL::libcurl ZLIB::ZLIB SQLite::SQLite3)
 target_compile_features(vc_reader_catalog PUBLIC cxx_std_20)
 if(VC_READER_BUILD_READER)
