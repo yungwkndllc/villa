@@ -322,6 +322,8 @@ public:
     explicit Catalog(OpenDataManifest manifest, std::string source = {});
     // The catalog a published index was built from.
     explicit Catalog(IndexPtr published);
+    // An http(s) catalog shares its manifest and published index with other loads of the
+    // same cache file version.
     [[nodiscard]] static Catalog load(const std::string& source = std::string(kDefaultManifestUrl),
                                       const CatalogLoadOptions& options = {}, std::string* warning = nullptr);
     [[nodiscard]] const OpenDataManifest& manifest() const;

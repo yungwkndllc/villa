@@ -5,6 +5,7 @@
 #include <mutex>
 #include <tuple>
 
+#include "catalog_io.hpp"
 #include "reader_types.hpp"
 #include "sigv4.hpp"
 
@@ -938,9 +939,29 @@ bool isInkLabel(const Asset& asset) { return asset.source().artifactKind == arti
 struct Catalog::State {
     std::shared_ptr<const OpenDataManifest> manifest;
     std::string source;
+    bool sharedManifest = false;  // loadCatalogShared's: its index is shared too
     std::once_flag indexed;
     IndexPtr index;
 };
+namespace {
+// The published index of a shared manifest. It depends on the manifest alone, so catalogs
+// loaded from the same cache file version share one rather than each building it; the
+// latest is kept, as cachedManifest keeps its manifest.
+IndexPtr sharedIndex(const std::shared_ptr<const OpenDataManifest>& manifest)
+{
+    static std::mutex mutex;
+    static IndexPtr latest;
+    {
+        std::lock_guard lock(mutex);
+        if (latest && latest->sharedManifest() == manifest) return latest;
+    }
+    auto built = std::make_shared<const RelationshipIndex>(manifest);
+    std::lock_guard lock(mutex);
+    if (latest && latest->sharedManifest() == manifest) return latest;
+    latest = built;
+    return built;
+}
+} // namespace
 Catalog::Catalog(OpenDataManifest manifest, std::string source) : state_(std::make_shared<State>())
 {
     state_->manifest = std::make_shared<const OpenDataManifest>(std::move(manifest));
@@ -948,6 +969,18 @@ Catalog::Catalog(OpenDataManifest manifest, std::string source) : state_(std::ma
 }
 Catalog Catalog::load(const std::string& source, const CatalogLoadOptions& options, std::string* warning)
 {
+    // An http(s) catalog keeps the manifest loadCatalogShared shares: a fresh cache file is
+    // parsed once per version, not on every load.
+    if (source.starts_with("https://") || source.starts_with("http://")) {
+        auto shared = loadCatalogShared(source, options);
+        if (warning) *warning = std::move(shared.warning);
+        Catalog out;
+        out.state_ = std::make_shared<State>();
+        out.state_->manifest = std::move(shared.manifest);
+        out.state_->source = source;
+        out.state_->sharedManifest = true;
+        return out;
+    }
     auto result = loadCatalog(source, options);
     if (warning) *warning = std::move(result.warning);
     return Catalog(std::move(result.manifest), source);
@@ -962,7 +995,8 @@ const std::string& Catalog::source() const { return state_->source; }
 const IndexPtr& Catalog::index() const
 {
     std::call_once(state_->indexed, [&] {
-        if (!state_->index) state_->index = std::make_shared<RelationshipIndex>(state_->manifest);
+        if (!state_->index)
+            state_->index = state_->sharedManifest ? sharedIndex(state_->manifest) : std::make_shared<RelationshipIndex>(state_->manifest);
     });
     return state_->index;
 }

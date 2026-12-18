@@ -1,5 +1,6 @@
 // loadCatalog reports whether the catalog it returns is the one in its cache file,
 // which is what readers of the cache file (cachedManifest) see.
+#include "vc_reader/browsing.hpp"
 #include "vc_reader/catalog.hpp"
 #include <arpa/inet.h>
 #include <netinet/in.h>
@@ -117,6 +118,21 @@ int main()
         std::ofstream(written) << manifestNaming("Live");
         loaded = loadCatalog(url, {written});
         require(names(&loaded.manifest, "Live") && names(cachedManifest(written).get(), "Live"), "and again");
+
+        // Catalogs loaded from the cache share its parse and their published index; a
+        // rewritten file gives a catalog and index of its own.
+        {
+            const auto first = Catalog::load(url, {written});
+            const auto second = Catalog::load(url, {written});
+            require(names(&first.manifest(), "Live") && &first.manifest() == &second.manifest() && first.index() == second.index(),
+                    "loaded catalogs share a parse and an index");
+            std::ofstream(written) << manifestNaming("Rewritten");
+            const auto rewritten = Catalog::load(url, {written});
+            require(names(&rewritten.manifest(), "Rewritten") && rewritten.index() != first.index() &&
+                        names(&rewritten.index()->manifest(), "Rewritten") && names(&first.index()->manifest(), "Live"),
+                    "a rewritten cache file is indexed again");
+            std::ofstream(written) << manifestNaming("Live");
+        }
 
         // A cache that cannot be written: the download is returned, but it is not on disk.
         const auto notADirectory = root / "file";
