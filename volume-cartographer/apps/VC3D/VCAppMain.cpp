@@ -438,6 +438,15 @@ auto main(int argc, char* argv[]) -> int
         cacheSizeGB = static_cast<size_t>(parsed);
     }
 
+    // Opening a project and the open-data catalog window both read the cached
+    // catalog; parse it while the window is built. cachedManifest holds its lock
+    // while parsing, so the first reader waits for this parse instead of starting
+    // another. The path is resolved here, before the thread, as it reads the
+    // environment; every exit below is std::_Exit, so the thread needs no join.
+    std::thread([cacheFile = vcr::catalog::catalogCacheFile(std::string(vcr::catalog::kDefaultManifestUrl))] {
+        (void)vcr::catalog::cachedManifest(cacheFile);
+    }).detach();
+
     int rc = 0;
     {
         CWindow aWin(cacheSizeGB);
