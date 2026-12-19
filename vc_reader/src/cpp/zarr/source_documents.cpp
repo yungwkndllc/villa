@@ -138,6 +138,20 @@ std::optional<std::string> sourceDocument(const std::string& location, const std
     return found ? std::move(*found) : std::nullopt;
 }
 
+bool knownMissing(const std::string& location, const std::string& name, const OpenOptions& options)
+{
+    if (!isRemote(location))
+        return false;
+    const auto known = remoteAnswer(location, name, options, false, {});
+    return known && !*known;
+}
+
+void keepMissing(const std::string& location, const std::string& name, const OpenOptions& options)
+{
+    if (isRemote(location))
+        (void)remoteAnswer(location, name, options, true, [] { return std::optional<std::string>(); });
+}
+
 std::vector<std::string> sourceChildren(const std::string& location, const OpenOptions& options)
 {
     const auto listed = remoteAnswer(location, kChildren, options, !options.offline, [&] {

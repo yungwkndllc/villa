@@ -11,6 +11,7 @@
 #include "../element_type.hpp"
 #include "../rounding.hpp"
 #include "../platform_io.hpp"
+#include "../zarr/files.hpp"
 
 #ifdef _WIN32
 #include <process.h>
@@ -76,10 +77,14 @@ std::unique_ptr<sources::SourceReader> openImage(const std::string& path, const 
     (void)reader->shape();
     return reader;
 }
-// mask.tif as YX or as pages (ZYX, the first counts); null when there is none.
+// mask.tif as YX or as pages (ZYX, the first counts); null when there is none. A remote
+// surface's missing mask is kept as missing, like a missing Zarr document: most surfaces
+// have none, and it is then not asked for at every open, nor a cache miss offline.
 std::unique_ptr<sources::SourceReader> openMask(const std::string& location, const sources::SourceReader::Settings& settings)
 {
     const auto path = child(location, "mask.tif");
+    const auto options = (settings.options ? settings.options : sources::defaultOptions())(path);
+    if (zarr::detail::knownMissing(location, "mask.tif", options)) return nullptr;
     try {
         try {
             return openImage(path, "label", {"y", "x"}, settings);
@@ -87,6 +92,7 @@ std::unique_ptr<sources::SourceReader> openMask(const std::string& location, con
             return openImage(path, "label", {"z", "y", "x"}, settings);
         }
     } catch (const zarr::NotFound&) {
+        zarr::detail::keepMissing(location, "mask.tif", options);
         return nullptr;
     }
 }

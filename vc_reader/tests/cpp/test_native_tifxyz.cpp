@@ -2,6 +2,10 @@
 #include "vc_reader/image_write.hpp"
 #include "vc_reader/source_reader.hpp"
 #include "vc_reader/tifxyz.hpp"
+#include "vc_reader/zarr.hpp"
+
+#include "../../src/cpp/zarr/files.hpp"
+#include "../support/LoopbackHttpServer.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -136,6 +140,66 @@ static void scaleCheck()
     std::vector<float> none(std::size_t(4) * 5 * 3, -1.0f);
     const auto empty = tifxyz::checkScale(none.data(), 4, 5, {1, 1});
     CHECK(!empty.deviation[0] && !empty.deviation[1] && !empty.measured.both);
+}
+
+// A remote surface without mask.tif (as published open-data surfaces are) is asked for its
+// mask once: the answer is kept like a missing Zarr document, in this process and in the
+// disk cache, so later opens - in a later process, or offline - read no mask without asking.
+// A surface with a mask still reads it.
+static void remoteMissingMask(const fs::path& root)
+{
+    const auto served = root / "served";
+    {
+        auto bare = plane(6, 7, 1, "bare");
+        tifxyz::WriteOptions options;
+        options.mask = false;
+        tifxyz::write(served / "bare", bare, options);
+        auto masked = plane(6, 7, 1, "masked");
+        tifxyz::write(served / "masked", masked);
+    }
+    test::LoopbackHttpServer server;
+    server.serveDirectory(served);
+    const auto cache = root / "mask-cache";
+    const auto optionsFor = [&](bool offline) {
+        return sources::OptionsFor([=](const std::string&) {
+            zarr::OpenOptions out;
+            out.cacheDirs = {cache.string()};
+            out.offline = offline;
+            return out;
+        });
+    };
+    const auto asked = [&](const std::string& path) {
+        int count = 0;
+        for (const auto& request : server.requests()) count += int(request.path == path);
+        return count;
+    };
+    const auto bare = server.url() + "/bare";
+    const auto local = tifxyz::read((served / "bare").string());
+    for (int i = 0; i < 3; ++i) {
+        const auto surface = tifxyz::read(bare, true, optionsFor(false));
+        CHECK(surface.xyz() == local.xyz() && surface.valid() == local.valid());
+    }
+    CHECK(asked("/bare/mask.tif") == 1);
+    // A later process finds the answer on disk; offline it is the same answer.
+    zarr::detail::dropRememberedSourceDocuments();
+    CHECK(tifxyz::read(bare, true, optionsFor(false)).valid() == local.valid());
+    zarr::detail::dropRememberedSourceDocuments();
+    CHECK(tifxyz::read(bare, true, optionsFor(true)).valid() == local.valid());
+    CHECK(asked("/bare/mask.tif") == 1);
+    CHECK(tifxyz::readMask(bare, 6, 7, optionsFor(true)).empty());
+    // Offline, a surface no cache has seen is still a cache miss, not a surface without a mask.
+    bool missed = false;
+    try {
+        (void)tifxyz::read(server.url() + "/never", true, optionsFor(true));
+    } catch (const CacheMiss&) {
+        missed = true;
+    }
+    CHECK(missed);
+    // A mask that exists is read, and is not kept as missing.
+    const auto masked = server.url() + "/masked";
+    CHECK(tifxyz::read(masked, true, optionsFor(false)).valid() == tifxyz::read((served / "masked").string()).valid());
+    CHECK(asked("/masked/mask.tif") >= 1);
+    CHECK(!tifxyz::readMask(masked, 6, 7, optionsFor(true)).empty());
 }
 
 int main()
@@ -348,5 +412,6 @@ int main()
     }
     fs::remove_all(root);
     scaleCheck();
+    remoteMissingMask(root);
     return 0;
 }

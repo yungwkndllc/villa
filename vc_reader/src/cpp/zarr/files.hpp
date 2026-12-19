@@ -55,6 +55,12 @@ constexpr const char* kSourceDocuments = ".vc_reader_source";
 // `known` (optional): false when, offline, no cache says whether there is one.
 std::optional<std::string> sourceDocument(const std::string& location, const std::string& name,
                                           const OpenOptions& options, bool* known = nullptr);
+// That a remote node has no file `name` (the store answered 404), kept like a missing
+// document (<name>.missing), for a file whose bytes are read and cached elsewhere
+// (EncodedFiles): it is not asked for again, online or offline. Whether this process or
+// a disk cache already says so; a local location never.
+bool knownMissing(const std::string& location, const std::string& name, const OpenOptions& options);
+void keepMissing(const std::string& location, const std::string& name, const OpenOptions& options);
 // Drops what this process remembers, not what the disk caches hold: the state
 // a later process starts from. For tests of the disk copies.
 void dropRememberedSourceDocuments();
