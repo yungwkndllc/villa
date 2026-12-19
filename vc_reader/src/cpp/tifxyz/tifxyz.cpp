@@ -25,6 +25,7 @@
 #include <cstring>
 #include <exception>
 #include <fstream>
+#include <functional>
 #include <limits>
 #include <mutex>
 #include <random>
@@ -580,33 +581,50 @@ void write(const std::filesystem::path& path, Surface& surface, const WriteOptio
         if (options.tile) tiff.tile = std::array<int, 2>{*options.tile, *options.tile};
         const auto rows = surface.rows(), cols = surface.cols();
         const auto cells = std::size_t(rows) * std::size_t(cols);
-        std::vector<float> component(cells);
+        for (const auto& channel : options.channels)
+            if (channel.name.empty() || channel.name == "." || channel.name == ".." ||
+                channel.name.find_first_of("/\\") != std::string::npos ||
+                channel.name == "x" || channel.name == "y" || channel.name == "z" || !channel.data)
+                throw std::invalid_argument("invalid tifxyz channel name or buffer");
+        // Each file is encoded on its own, so they are written together; the first error in
+        // x, y, z, mask, channel order is the one reported.
+        std::vector<std::function<void()>> writes;
         const char* names[3]{"x.tif", "y.tif", "z.tif"};
-        for (std::size_t a = 0; a < 3; ++a) {
-            for (std::size_t i = 0; i < cells; ++i) component[i] = surface.xyz()[i * 3 + a];
-            sources::writeTiff(temporary / names[a], component.data(), "<f4", rows, cols, 1, tiff);
-        }
+        for (std::size_t a = 0; a < 3; ++a)
+            writes.emplace_back([&, a] {
+                std::vector<float> component(cells);
+                for (std::size_t i = 0; i < cells; ++i) component[i] = surface.xyz()[i * 3 + a];
+                sources::writeTiff(temporary / names[a], component.data(), "<f4", rows, cols, 1, tiff);
+            });
+        if (options.mask)
+            writes.emplace_back([&] {
+                std::vector<std::uint8_t> mask(cells);
+                for (std::size_t i = 0; i < cells; ++i) mask[i] = surface.valid()[i] ? 255 : 0;
+                sources::writeTiff(temporary / "mask.tif", mask.data(), "|u1", rows, cols, 1, tiff);
+            });
+        for (const auto& channel : options.channels)
+            writes.emplace_back([&] {
+                auto settings = tiff;
+                if (channel.components == 2 || channel.components > 4) settings.compression = "lzw";
+                sources::writeTiff(temporary / utf8Path(channel.name + ".tif"), channel.data, channel.dtype,
+                    channel.rows, channel.cols, channel.components, settings);
+            });
+        std::vector<std::exception_ptr> errors(writes.size());
+        samplingPool().parallel_for(writes.size(), [&](std::size_t f) {
+            try {
+                writes[f]();
+            } catch (...) {
+                errors[f] = std::current_exception();
+            }
+        });
+        for (const auto& error : errors)
+            if (error) std::rethrow_exception(error);
         const auto box = surface.bounds().value_or(Bounds{0, 0, 0, 0, 0, 0});
         json document = metadata.document();
         document["bbox"] = {{box[0], box[1], box[2]}, {box[3], box[4], box[5]}};
         if (!document.contains("type")) document["type"] = "seg";
         if (!document.contains("format")) document["format"] = "tifxyz";
         zarr::atomicWrite(temporary / "meta.json", document.dump(2) + "\n");
-        if (options.mask) {
-            std::vector<std::uint8_t> mask(cells);
-            for (std::size_t i = 0; i < cells; ++i) mask[i] = surface.valid()[i] ? 255 : 0;
-            sources::writeTiff(temporary / "mask.tif", mask.data(), "|u1", rows, cols, 1, tiff);
-        }
-        for (const auto& channel : options.channels) {
-            if (channel.name.empty() || channel.name == "." || channel.name == ".." ||
-                channel.name.find_first_of("/\\") != std::string::npos ||
-                channel.name == "x" || channel.name == "y" || channel.name == "z" || !channel.data)
-                throw std::invalid_argument("invalid tifxyz channel name or buffer");
-            auto settings = tiff;
-            if (channel.components == 2 || channel.components > 4) settings.compression = "lzw";
-            sources::writeTiff(temporary / utf8Path(channel.name + ".tif"), channel.data, channel.dtype,
-                channel.rows, channel.cols, channel.components, settings);
-        }
         files::publishDirectory(temporary,path,options.overwrite);
     } catch (...) {
         std::error_code ignored;

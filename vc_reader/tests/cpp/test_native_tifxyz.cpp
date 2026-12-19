@@ -239,6 +239,31 @@ int main()
         const auto back = tifxyz::read(path.string());
         CHECK(back.valid() == valid && back.xyz() == expected);
     }
+    // x, y, z, the mask and channels are written together; a bad channel name is refused
+    // before any of them.
+    {
+        auto surface = plane(40, 50, 0.05, "c");
+        std::vector<std::uint8_t> labels(40 * 50);
+        for (std::size_t i = 0; i < labels.size(); ++i) labels[i] = std::uint8_t(i % 251);
+        std::vector<float> extra(40 * 50, 3.5f);
+        tifxyz::WriteOptions options;
+        options.compression = "lzw";
+        options.channels.push_back({"labels", labels.data(), "|u1", 40, 50, 1});
+        options.channels.push_back({"extra", extra.data(), "<f4", 40, 50, 1});
+        const auto path = root / "channels";
+        tifxyz::write(path, surface, options);
+        for (const char* name : {"x.tif", "y.tif", "z.tif", "mask.tif", "labels.tif", "extra.tif", "meta.json"}) CHECK(fs::exists(path / name));
+        const auto back = tifxyz::read(path.string());
+        CHECK(back.xyz() == surface.xyz() && back.valid() == surface.valid());
+        options.channels.push_back({"x", extra.data(), "<f4", 40, 50, 1});
+        bool refused = false;
+        try {
+            tifxyz::write(root / "refused", surface, options);
+        } catch (const std::invalid_argument&) {
+            refused = true;
+        }
+        CHECK(refused && !fs::exists(root / "refused"));
+    }
     // Validity: mask, negative and non-finite coordinates; all three coordinates of a missing vertex are -1.
     {
         std::vector<float> xyz(4 * 3, 5.f);
