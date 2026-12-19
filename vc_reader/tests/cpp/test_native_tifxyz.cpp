@@ -2,6 +2,9 @@
 #include "vc_reader/image_write.hpp"
 #include "vc_reader/source_reader.hpp"
 #include "vc_reader/tifxyz.hpp"
+#include "vc_reader/zarr.hpp"
+
+#include "../support/LoopbackHttpServer.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -136,6 +139,68 @@ static void scaleCheck()
     std::vector<float> none(std::size_t(4) * 5 * 3, -1.0f);
     const auto empty = tifxyz::checkScale(none.data(), 4, 5, {1, 1});
     CHECK(!empty.deviation[0] && !empty.deviation[1] && !empty.measured.both);
+}
+
+// A remote folder is listed, never asked file by file: no TIFF is fetched to find a surface,
+// and each folder costs one listing. The answer is the one a local folder gives.
+static void remoteListing(const fs::path& root)
+{
+    const auto bucket = root / "bucket";
+    const auto tree = bucket / "segments";
+    for (const auto* where : {"a/mesh/one.tifxyz", "a/mesh/two.tifxyz", "b/mesh/three.tifxyz", "c/deep/er/four.tifxyz"}) {
+        auto surface = plane(6, 7, 1, fs::path(where).stem().string());
+        tifxyz::write(tree / where, surface);
+    }
+    // A folder with meta.json but no z.tif is not a surface; a zarr beside the meshes is walked.
+    fs::create_directories(tree / "a" / "partial");
+    std::ofstream(tree / "a" / "partial" / "meta.json") << R"({"scale": [1, 1]})";
+    std::ofstream(tree / "a" / "partial" / "x.tif") << "x";
+    fs::create_directories(tree / "b" / "volume.zarr" / "0" / "0");
+    std::ofstream(tree / "b" / "volume.zarr" / ".zgroup") << R"({"zarr_format": 2})";
+    std::ofstream(tree / "b" / "volume.zarr" / "0" / "0" / "0") << "chunk";
+
+    test::LoopbackHttpServer server;
+    server.serveBucket("listed", bucket, true);
+    const auto access = zarr::s3Access("s3://listed/segments", Auth{"s3", "key", "secret", "", "us-east-1"}, server.url());
+    const sources::OptionsFor options = [&](const std::string&) {
+        zarr::OpenOptions out;
+        out.access = access;
+        out.cacheDirs = {(root / "remote-cache").string()};
+        return out;
+    };
+    const auto names = [](const std::vector<tifxyz::Entry>& entries, const std::string& base) {
+        std::vector<std::string> out;
+        for (const auto& entry : entries) {
+            CHECK(entry.error.empty());
+            out.push_back(entry.location.substr(base.size()) + "=" + entry.metadata.uuid);
+        }
+        return out;
+    };
+    const auto local = names(tifxyz::list(tree.string()), tree.string());
+    CHECK((local == std::vector<std::string>{"/a/mesh/one.tifxyz=one", "/a/mesh/two.tifxyz=two", "/b/mesh/three.tifxyz=three",
+                                             "/c/deep/er/four.tifxyz=four"}));
+    const auto remote = names(tifxyz::list("s3://listed/segments", true, std::nullopt, options), "s3://listed/segments");
+    CHECK(remote == local);
+    const auto tiffs = [&] {
+        int count = 0;
+        for (const auto& request : server.requests()) count += int(request.path.ends_with(".tif"));
+        return count;
+    };
+    const auto listings = [&] {
+        int count = 0;
+        for (const auto& request : server.requests()) count += int(request.query.count("list-type"));
+        return count;
+    };
+    CHECK(tiffs() == 0);
+    // segments; a, b, c; a/mesh, a/partial, b/mesh, b/volume.zarr, c/deep; the three surfaces
+    // in a/mesh and b/mesh, b/volume.zarr/0, c/deep/er; b/volume.zarr/0/0, the fourth surface.
+    CHECK(listings() == 16);
+    // Not recursive: the top folder's children only, one listing each.
+    const auto before = listings();
+    CHECK(tifxyz::list("s3://listed/segments/a/mesh", false, std::nullopt, options).size() == 2);
+    CHECK(listings() - before == 3 && tiffs() == 0);
+    // A range filters by the stored boxes, as locally.
+    CHECK(tifxyz::list("s3://listed/segments", true, std::array<double, 2>{0, 29}, options).empty());
 }
 
 int main()
@@ -348,5 +413,6 @@ int main()
     }
     fs::remove_all(root);
     scaleCheck();
+    remoteListing(root);
     return 0;
 }

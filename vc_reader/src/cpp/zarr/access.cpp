@@ -492,6 +492,16 @@ ListingRequest listingRequest(const Access& access, const std::string& location,
     return {*s3, s3::Prefix{origin, prefixKey + keyPrefix}, prefixKey};
 }
 
+// The process's client for listings. One listing fetches its pages in turn; the slots let
+// listings made from several threads (a folder walk) run at once.
+std::shared_ptr<HttpClient> listingClient(const Access& access)
+{
+    HttpOptions options;
+    options.connections = 16;
+    options.auth = access.auth;
+    return httpClient(options);
+}
+
 s3::ListPage fetchPage(HttpClient& http, const ListingRequest& request, std::string_view delimiter,
                        const std::string& token, int maxKeys)
 {
@@ -506,10 +516,7 @@ void listPages(const Access& access, const std::string& location, std::string_vi
                const std::function<void(const s3::ListPage&, const std::string&)>& visit)
 {
     const auto request = listingRequest(access, location, keyPrefix);
-    HttpOptions options;
-    options.connections = 1;
-    options.auth = access.auth;
-    const auto http = httpClient(options);
+    const auto http = listingClient(access);
     std::string token;
     do {
         const auto page = fetchPage(*http, request, delimiter, token, 1000);
@@ -523,10 +530,7 @@ Listing listPage(const Access& access, const std::string& location, const std::s
                  const std::string& continuationToken, int maxKeys)
 {
     const auto request = listingRequest(access, location, keyPrefix);
-    HttpOptions options;
-    options.connections = 1;
-    options.auth = access.auth;
-    const auto page = fetchPage(*httpClient(options), request, "/", continuationToken, maxKeys);
+    const auto page = fetchPage(*listingClient(access), request, "/", continuationToken, maxKeys);
     Listing listing;
     for (const auto& object : page.objects) {
         auto key = object.key.substr(request.prefixKey.size());

@@ -11,6 +11,7 @@
 #include "../element_type.hpp"
 #include "../rounding.hpp"
 #include "../platform_io.hpp"
+#include "../thread_pool.hpp"
 
 #ifdef _WIN32
 #include <process.h>
@@ -22,6 +23,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <exception>
 #include <fstream>
 #include <limits>
 #include <mutex>
@@ -474,36 +476,89 @@ Surface read(const std::string& location, bool useMask, const sources::OptionsFo
     return out;
 }
 
+namespace {
+// Whether a folder holds a surface (meta.json, x.tif, y.tif, z.tif), and its subfolders when
+// asked for. A remote folder answers both from one listing: asking for each file is a GET
+// of the whole TIFF where the store is not signed.
+struct Folder {
+    bool surface = false;
+    std::vector<std::string> children;
+};
+Folder inspect(const zarr::Store& store, bool surfaceWanted, bool childrenWanted)
+{
+    static constexpr const char* kParts[] = {"meta.json", "x.tif", "y.tif", "z.tif"};
+    Folder out;
+    if (!store.remote()) {
+        out.surface = surfaceWanted && std::all_of(std::begin(kParts), std::end(kParts), [&](const char* name) { return store.exists(name); });
+        if (childrenWanted) out.children = store.children();
+        return out;
+    }
+    std::vector<std::string> files;
+    std::string token;
+    do {
+        auto page = store.listPage({}, token);
+        for (auto& object : page.objects) files.push_back(std::move(object.key));
+        if (childrenWanted)
+            for (auto& name : page.children) out.children.push_back(std::move(name));
+        token = std::move(page.nextContinuationToken);
+        // Keys come in order: past z.tif, a later page cannot hold one of the four.
+        if (!childrenWanted && !files.empty() && files.back() > "z.tif") break;
+    } while (!token.empty());
+    out.surface = surfaceWanted && std::all_of(std::begin(kParts), std::end(kParts), [&](const char* name) { return std::find(files.begin(), files.end(), name) != files.end(); });
+    std::sort(out.children.begin(), out.children.end());
+    return out;
+}
+}  // namespace
+
 std::vector<Entry> list(const std::string& folder, bool recursive, const std::optional<std::array<double, 2>>& zRange, const sources::OptionsFor& options)
 {
     const auto optionsFor = resolved(options);
     std::vector<Entry> out;
-    std::vector<std::string> pending{trimmed(folder)};
-    bool top = true;
-    while (!pending.empty()) {
-        const auto location = std::move(pending.back());
-        pending.pop_back();
-        const zarr::Store store(utf8Path(location), optionsFor(location).access);
-        if (!top && store.exists("meta.json") && store.exists("x.tif") && store.exists("y.tif") && store.exists("z.tif")) {
-            Entry entry;
-            entry.location = location;
+    std::vector<std::string> level{trimmed(folder)};
+    // The folders of one level are looked at together; remote folders cost a request or two each.
+    ThreadPool pool(15);
+    for (bool top = true; !level.empty(); top = false) {
+        struct Visit {
+            std::optional<Entry> entry;
+            std::vector<std::string> children;
+            std::exception_ptr error;
+        };
+        std::vector<Visit> visits(level.size());
+        pool.parallel_for(level.size(), [&](std::size_t i) {
+            auto& visit = visits[i];
+            const auto& location = level[i];
             try {
-                entry.metadata = readMetadata(location, optionsFor);
-                if (zRange) {
-                    auto box = entry.metadata.bbox;
-                    if (box && hasMissingMarker(*box)) box = read(location, true, optionsFor).bounds();
-                    if (!box || ((*box)[2] <= (*zRange)[1] && (*box)[5] >= (*zRange)[0])) out.push_back(std::move(entry));
-                } else {
-                    out.push_back(std::move(entry));
+                const zarr::Store store(utf8Path(location), optionsFor(location).access);
+                auto contents = inspect(store, !top, top || recursive);
+                if (contents.surface) {
+                    Entry entry;
+                    entry.location = location;
+                    try {
+                        entry.metadata = readMetadata(location, optionsFor);
+                        if (zRange) {
+                            auto box = entry.metadata.bbox;
+                            if (box && hasMissingMarker(*box)) box = read(location, true, optionsFor).bounds();
+                            if (!box || ((*box)[2] <= (*zRange)[1] && (*box)[5] >= (*zRange)[0])) visit.entry = std::move(entry);
+                        } else {
+                            visit.entry = std::move(entry);
+                        }
+                    } catch (const std::exception& e) {
+                        entry.error = e.what();
+                        visit.entry = std::move(entry);
+                    }
                 }
-            } catch (const std::exception& e) {
-                entry.error = e.what();
-                out.push_back(std::move(entry));
+                for (const auto& name : contents.children) visit.children.push_back(child(location, name));
+            } catch (...) {
+                visit.error = std::current_exception();
             }
+        });
+        std::vector<std::string> next;
+        for (auto& visit : visits) {
+            if (visit.error) std::rethrow_exception(visit.error);
+            if (visit.entry) out.push_back(std::move(*visit.entry));
+            for (auto& name : visit.children) next.push_back(std::move(name));
         }
-        if (top || recursive)
-            for (const auto& name : store.children()) pending.push_back(child(location, name));
-        top = false;
+        level = std::move(next);
     }
     std::sort(out.begin(), out.end(), [](const Entry& a, const Entry& b) { return a.location < b.location; });
     return out;
