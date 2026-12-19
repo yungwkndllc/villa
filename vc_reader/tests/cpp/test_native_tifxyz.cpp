@@ -218,6 +218,27 @@ int main()
         }
         CHECK(message.find("y.tif") != std::string::npos && message.find("z.tif") == std::string::npos);
     }
+    // A grid of several parts (more than 2^18 vertices), invalid vertices in each: built and read
+    // back with the validity and -1 markers of a vertex-by-vertex pass.
+    {
+        const int rows = 700, cols = 450;
+        const auto cells = std::size_t(rows) * std::size_t(cols);
+        std::vector<float> xyz(cells * 3), expected(cells * 3);
+        std::vector<std::uint8_t> valid(cells);
+        for (std::size_t i = 0; i < cells; ++i) {
+            for (int a = 0; a < 3; ++a) xyz[i * 3 + std::size_t(a)] = float(i % 1000) + float(a) * 0.25f;
+            if (i % 997 == 0) xyz[i * 3 + i % 3] = -1.f;
+            if (i % 1009 == 0) xyz[i * 3 + (i + 1) % 3] = std::nanf("");
+            valid[i] = tifxyz::vertexValid(&xyz[i * 3]);
+            for (int a = 0; a < 3; ++a) expected[i * 3 + std::size_t(a)] = valid[i] ? xyz[i * 3 + std::size_t(a)] : -1.f;
+        }
+        tifxyz::Surface surface(rows, cols, xyz, {}, {});
+        CHECK(surface.valid() == valid && surface.xyz() == expected);
+        const auto path = root / "parts";
+        tifxyz::write(path, surface);
+        const auto back = tifxyz::read(path.string());
+        CHECK(back.valid() == valid && back.xyz() == expected);
+    }
     // Validity: mask, negative and non-finite coordinates; all three coordinates of a missing vertex are -1.
     {
         std::vector<float> xyz(4 * 3, 5.f);

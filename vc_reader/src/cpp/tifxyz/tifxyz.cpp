@@ -123,19 +123,31 @@ void applyMask(sources::SourceReader& mask, const MaskGrid& g, std::int64_t r0, 
             if (std::all_of(p, p + item, [](std::uint8_t b) { return b == 0; })) valid[std::size_t(y / g.factorY) * std::size_t(cols) + std::size_t(x / g.factorX)] = 0;
         }
 }
-// A block's values as floats, every `stride`th output.
-void toFloats(const sources::Block& block, float* out, std::size_t stride)
+// A coordinate block's element type; refuses types other than floats and integers.
+ElementType coordinateType(const sources::Block& block)
 {
     const auto type = elementOf(block.dtype);
     if (type.kind != 'f' && type.kind != 'u' && type.kind != 'i') bad("tifxyz coordinates of dtype " + block.dtype + " are not supported");
-    const auto n = block.nbytes / type.itemsize;
+    return type;
+}
+// Values [first, end) of a block of coordinateType `type` as floats, every `stride`th output.
+void toFloats(const sources::Block& block, const ElementType& type, float* out, std::size_t stride, std::size_t first, std::size_t end)
+{
     const auto* data = block.data.get();
     if (block.dtype == "<f4") {
-        for (std::size_t i = 0; i < n; ++i) std::memcpy(out + i * stride, data + i * 4, 4);
+        for (std::size_t i = first; i < end; ++i) std::memcpy(out + i * stride, data + i * 4, 4);
         return;
     }
-    for (std::size_t i = 0; i < n; ++i) out[i * stride] = float(type.load(data + i * type.itemsize));
+    for (std::size_t i = first; i < end; ++i) out[i * stride] = float(type.load(data + i * type.itemsize));
 }
+// fn(first, end) over [0, n) in parts of `part` items, on the sampling pool. Each part is
+// one range of items, so a loop whose items are independent gives the same result.
+template <class F>
+void inParts(std::size_t n, std::size_t part, F&& fn)
+{
+    samplingPool().parallel_for((n + part - 1) / part, [&](std::size_t p) { fn(p * part, std::min(n, (p + 1) * part)); });
+}
+constexpr std::size_t kCellsPerPart = std::size_t(1) << 18;
 std::string newUuid()
 {
     std::random_device device;
@@ -221,14 +233,30 @@ Coordinates Reader::window(const std::array<std::int64_t, 4>& box)
     out.rows = box[2];
     out.cols = box[3];
     const auto cells = std::size_t(box[2]) * std::size_t(box[3]);
-    out.xyz.resize(cells * 3);
+    // x, y and z read together, each into its own block; then interleaved in parts of the
+    // grid. The first error in x, y, z order is the one reported.
+    sources::Block blocks[3];
+    std::exception_ptr errors[3];
+    samplingPool().parallel_for(3, [&](std::size_t a) {
+        try {
+            blocks[a] = s.xyz[a]->read({box[0], box[1]}, {box[2], box[3]});
+        } catch (...) {
+            errors[a] = std::current_exception();
+        }
+    });
+    for (const auto& error : errors)
+        if (error) std::rethrow_exception(error);
+    const ElementType types[3]{coordinateType(blocks[0]), coordinateType(blocks[1]), coordinateType(blocks[2])};
     for (std::size_t a = 0; a < 3; ++a) {
-        const auto block = s.xyz[a]->read({box[0], box[1]}, {box[2], box[3]});
-        out.storedBytes += block.nbytes;
-        toFloats(block, out.xyz.data() + a, 3);
+        if (blocks[a].nbytes != cells * types[a].itemsize) bad(s.location + ": tifxyz coordinate block does not match the window");
+        out.storedBytes += blocks[a].nbytes;
     }
+    out.xyz.resize(cells * 3);
     out.valid.resize(cells);
-    for (std::size_t i = 0; i < cells; ++i) out.valid[i] = vertexValid(out.xyz.data() + i * 3);
+    inParts(cells, kCellsPerPart, [&](std::size_t first, std::size_t end) {
+        for (std::size_t a = 0; a < 3; ++a) toFloats(blocks[a], types[a], out.xyz.data() + a, 3, first, end);
+        for (std::size_t i = first; i < end; ++i) out.valid[i] = vertexValid(out.xyz.data() + i * 3);
+    });
     if (s.mask) applyMask(*s.mask, s.maskGrid, box[0], box[1], box[2], box[3], out.valid.data());
     return out;
 }
@@ -249,12 +277,14 @@ Surface::Surface(std::int64_t rows, std::int64_t cols, std::vector<float> xyz, s
     if (xyz_.size() != cells * 3) bad("tifxyz coordinates must hold rows x cols x 3 floats");
     if (!mask.empty() && mask.size() != cells) bad("tifxyz mask shape does not match the coordinate grid");
     valid_.resize(cells);
-    for (std::size_t i = 0; i < cells; ++i) {
-        float* p = xyz_.data() + i * 3;
-        valid_[i] = std::isfinite(p[0]) && std::isfinite(p[1]) && std::isfinite(p[2]) &&
-            (mask.empty() ? vertexValid(p) : mask[i] != 0);
-        if (!valid_[i] && !keepCoordinates) p[0] = p[1] = p[2] = -1.f;
-    }
+    inParts(cells, kCellsPerPart, [&](std::size_t first, std::size_t end) {
+        for (std::size_t i = first; i < end; ++i) {
+            float* p = xyz_.data() + i * 3;
+            valid_[i] = std::isfinite(p[0]) && std::isfinite(p[1]) && std::isfinite(p[2]) &&
+                (mask.empty() ? vertexValid(p) : mask[i] != 0);
+            if (!valid_[i] && !keepCoordinates) p[0] = p[1] = p[2] = -1.f;
+        }
+    });
 }
 
 std::array<std::int64_t, 2> Surface::fullShape() const
