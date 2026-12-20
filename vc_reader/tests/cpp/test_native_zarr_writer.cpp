@@ -340,6 +340,60 @@ std::string fileBytes(const fs::path& path)
     return {std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
 }
 
+// A region over many chunks, written in one call (its chunks on the shared workers),
+// stores what writing each chunk's part in a call of its own stores: the same chunk
+// files, the same omitted fill chunks, the same values, sharded or not.
+void manyChunkRegions(const fs::path& root)
+{
+    const vcr::Index shape{10, 13, 17}, chunks{3, 4, 5};
+    std::vector<uint8_t> base(10 * 13 * 17), patch(8 * 10 * 12, 0);
+    for (size_t i = 0; i < base.size(); ++i) base[i] = uint8_t(i * 7 % 251 + 1);
+    // The patch is fill (0) over chunk (1, 1, 1) and its +x neighbours, values elsewhere.
+    for (int z = 0; z < 8; ++z) for (int y = 0; y < 10; ++y) for (int x = 0; x < 12; ++x)
+        if (!(z + 1 >= 3 && z + 1 < 6 && y + 2 >= 4 && y + 2 < 8 && x + 3 >= 5))
+            patch[(z * 10 + y) * 12 + x] = uint8_t((z * 31 + y * 17 + x) % 200 + 3);
+    const auto byChunk = [&](vcr::zarr::Writer& w, const vcr::Index& start, const vcr::Index& size,
+                             const std::vector<uint8_t>& data, bool skip) {
+        for (int64_t cz = start[0] / 3; cz <= (start[0] + size[0] - 1) / 3; ++cz)
+        for (int64_t cy = start[1] / 4; cy <= (start[1] + size[1] - 1) / 4; ++cy)
+        for (int64_t cx = start[2] / 5; cx <= (start[2] + size[2] - 1) / 5; ++cx) {
+            const vcr::Index c{cz, cy, cx};
+            vcr::Index lo(3), n(3);
+            for (int i = 0; i < 3; ++i) {
+                lo[i] = std::max(start[i], c[i] * chunks[i]);
+                n[i] = std::min(start[i] + size[i], (c[i] + 1) * chunks[i]) - lo[i];
+            }
+            std::vector<uint8_t> part(size_t(n[0] * n[1] * n[2]));
+            for (int64_t z = 0; z < n[0]; ++z) for (int64_t y = 0; y < n[1]; ++y)
+                std::memcpy(part.data() + (z * n[1] + y) * n[2],
+                            data.data() + ((lo[0] - start[0] + z) * size[1] + (lo[1] - start[1] + y)) * size[2] + (lo[2] - start[2]),
+                            size_t(n[2]));
+            w.writeRegion(lo, n, part.data(), skip);
+        }
+    };
+    for (bool sharded : {false, true}) for (bool skip : {false, true}) {
+        vcr::zarr::CreateOptions o;
+        o.shape = shape; o.chunks = chunks; o.compressor = "gzip";
+        if (sharded) { o.version = 3; o.shardShape = {6, 8, 10}; }
+        const auto name = std::string(sharded ? "sharded" : "plain") + (skip ? "-skip" : "");
+        auto whole = vcr::zarr::Writer::create(root / "many" / name / "whole", o);
+        auto parts = vcr::zarr::Writer::create(root / "many" / name / "parts", o);
+        whole.writeRegion({0, 0, 0}, shape, base.data(), skip);
+        whole.writeRegion({1, 2, 3}, {8, 10, 12}, patch.data(), skip);
+        byChunk(parts, {0, 0, 0}, shape, base, skip);
+        byChunk(parts, {1, 2, 3}, {8, 10, 12}, patch, skip);
+        require(read(whole.reader(), {0, 0, 0}, shape, 1) == read(parts.reader(), {0, 0, 0}, shape, 1),
+                name + ": a many-chunk region reads back as its chunks written one by one");
+        for (int64_t z = 0; z < 4; ++z) for (int64_t y = 0; y < 4; ++y) for (int64_t x = 0; x < 4; ++x) {
+            const vcr::Index c{z, y, x};
+            require(whole.chunkExists(c) == parts.chunkExists(c), name + ": the same chunks are stored");
+            if (!sharded && whole.chunkExists(c))
+                require(fileBytes(whole.chunkPath(c)) == fileBytes(parts.chunkPath(c)), name + ": the same chunk bytes");
+        }
+        require(!skip || !whole.chunkExists({1, 1, 1}), name + ": a fill chunk of the region is omitted");
+    }
+}
+
 void shardEditing(const fs::path& root)
 {
     for (bool end : {false, true}) for (bool crc : {false, true}) for (auto sep : {".", "/"}) {
@@ -860,6 +914,7 @@ int main()
         codecs(root / "sharded-codecs", 3, true);
         mutableChunks(root / "sharded-mutable", 3, true);
         shardEditing(root);
+        manyChunkRegions(root);
         concurrentShards(root);
         pyramids(root);
         std::cout << "every codec round-trips; skip-empty, regions, attributes and validation passed\n";

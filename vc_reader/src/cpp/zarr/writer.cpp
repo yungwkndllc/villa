@@ -3,6 +3,7 @@
 #include "vc_reader/zarr_write.hpp"
 #include "vc_reader/array.hpp"
 #include "vc_reader/native/codecs.hpp"
+#include "vc_reader/native/thread_pool.hpp"
 #include "vc_reader/native/utf8_path.hpp"
 #include "format.hpp"
 #include "files.hpp"
@@ -17,6 +18,7 @@
 #include <span>
 #include <sstream>
 #include <string_view>
+#include <thread>
 #include <unistd.h>
 
 namespace fs = std::filesystem;
@@ -714,15 +716,22 @@ void Writer::writeRegion(const Index& start, const Index& shape, const std::uint
         c0[i] = start[i] / meta.chunks[i];
         c1[i] = (start[i] + shape[i] - 1) / meta.chunks[i];
     }
-    std::vector<std::uint8_t> buffer(meta.chunkBytes());
-    // A shard is rewritten once for all of the region's chunks in it, not once per chunk.
-    std::map<std::string, std::vector<std::pair<std::size_t, std::optional<std::vector<std::uint8_t>>>>> shardEdits;
+    std::vector<Index> chunks;
     Index idx = c0;
-    do {
+    do chunks.push_back(idx);
+    while (nextIndex(idx, c0, c1));
+    // Each chunk is filled, encoded and stored on its own, on the shared workers: distinct
+    // chunks may be written concurrently, and each one's bytes do not depend on the others.
+    // A shard's chunks are only encoded there; the shard is rewritten once for all of the
+    // region's chunks in it, after them, in chunk order.
+    std::vector<std::optional<std::vector<std::uint8_t>>> encoded(impl_->shards ? chunks.size() : 0);
+    const auto one = [&](std::size_t n) {
+        const auto& chunk = chunks[n];
+        std::vector<std::uint8_t> buffer(meta.chunkBytes());
         Index base(nd), lo(nd), extent(nd);
         bool covered = true;
         for (std::size_t i = 0; i < nd; ++i) {
-            base[i] = idx[i] * meta.chunks[i];
+            base[i] = chunk[i] * meta.chunks[i];
             const auto a = std::max(start[i], base[i]);
             const auto b = std::min(start[i] + shape[i], base[i] + meta.chunks[i]);
             lo[i] = a;
@@ -745,22 +754,46 @@ void Writer::writeRegion(const Index& start, const Index& shape, const std::uint
         copy_box(data + offset_of(src, regionStrides), regionStrides, buffer.data() + offset_of(dst, chunkStrides),
                  chunkStrides, extent, itemsize);
         if (impl_->shards) {
-            auto& edits = shardEdits[impl_->chunkKey(idx)];
-            edits.emplace_back(impl_->shards->locate(idx).second, std::nullopt);
             if (!skipEmpty || !impl_->isFill(buffer.data(), buffer.size()))
-                edits.back().second = encode(impl_->codec, impl_->encode, buffer.data(), buffer.size(), itemsize, meta.chunks);
+                encoded[n] = encode(impl_->codec, impl_->encode, buffer.data(), buffer.size(), itemsize, meta.chunks);
         } else if (skipEmpty) {
-            writeChunkSkipEmpty(idx, buffer.data(), buffer.size());
+            writeChunkSkipEmpty(chunk, buffer.data(), buffer.size());
         } else {
-            writeChunk(idx, buffer.data(), buffer.size());
+            writeChunk(chunk, buffer.data(), buffer.size());
         }
-    } while (nextIndex(idx, c0, c1));
-    for (const auto& [key, chunks] : shardEdits) {
-        std::vector<Impl::ShardEdit> edits;
-        for (const auto& [position, payload] : chunks)
-            edits.emplace_back(position, payload ? &*payload : nullptr);
-        impl_->updateShard(key, edits);
+    };
+    // Chunks in flight hold about 256 MiB at most, each about twice its decoded size (its
+    // buffer, then its encoded bytes and the codec's own): every worker for ordinary
+    // chunks, fewer for very large ones, and one at a time past 128 MiB.
+    constexpr std::size_t inFlightBytes = std::size_t(256) << 20;
+    const std::size_t workers = std::max(1u, std::thread::hardware_concurrency());
+    const std::size_t lanes =
+        std::min({chunks.size(), workers, std::max<std::size_t>(1, inFlightBytes / (2 * meta.chunkBytes()))});
+    if (lanes == 1) {
+        for (std::size_t n = 0; n < chunks.size(); ++n)
+            one(n);
+    } else {
+        std::atomic<std::size_t> next{0};
+        std::atomic<bool> failed{false};
+        sharedPool(workers)->parallel_for(lanes, [&](std::size_t) {
+            for (std::size_t n; !failed && (n = next++) < chunks.size();) {
+                try {
+                    one(n);
+                } catch (...) {
+                    failed = true;
+                    throw;
+                }
+            }
+        });
     }
+    if (!impl_->shards)
+        return;
+    std::map<std::string, std::vector<Impl::ShardEdit>> shardEdits;
+    for (std::size_t n = 0; n < chunks.size(); ++n)
+        shardEdits[impl_->chunkKey(chunks[n])].emplace_back(impl_->shards->locate(chunks[n]).second,
+                                                             encoded[n] ? &*encoded[n] : nullptr);
+    for (const auto& [key, edits] : shardEdits)
+        impl_->updateShard(key, edits);
 }
 
 bool removeNode(const fs::path& path, const Access& access)
