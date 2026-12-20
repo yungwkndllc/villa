@@ -282,7 +282,7 @@ std::optional<std::array<double, 3>> levelVoxelSizeZYX(const StoreMetadata& meta
     return std::array<double, 3>{*metadata.voxelSizeUm * scale[0], *metadata.voxelSizeUm * scale[1], *metadata.voxelSizeUm * scale[2]};
 }
 
-StoreMetadata volumeMetadata(const std::string& input, const OpenOptions& options)
+StoreMetadata volumeMetadata(const std::string& input, const OpenOptions& options, bool catalog)
 {
     auto location = withoutTrailingSlashes(input, true);
     const bool remote = isRemote(location);
@@ -299,7 +299,7 @@ StoreMetadata volumeMetadata(const std::string& input, const OpenOptions& option
     }
     // The catalog's entry, from the catalog's own cache. Stores outside the
     // public channels are not in the catalog, so it is not loaded for them.
-    if (remote && isPublicLocation(location)) {
+    if (catalog && remote && isPublicLocation(location)) {
         const auto manifest = catalogManifest(offline);
         if (const auto entry = manifest ? manifest->volumeMetadataAt(location) : std::nullopt) {
             if (!metadata.voxelSizeUm)

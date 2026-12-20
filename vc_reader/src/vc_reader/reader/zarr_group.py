@@ -85,8 +85,8 @@ class ZarrGroup:
 
     @property
     def metadata(self) -> StoreMetadata:
-        """What is known about the volume: its store's ``meta.json`` / ``metadata.json``
-        and the Open Data catalog, read when it was opened."""
+        """What is known about the volume: its store's ``meta.json`` / ``metadata.json``,
+        read when an array of it is opened, and the Open Data catalog, read when first asked for."""
         if self._metadata is None:
             self._metadata = StoreMetadata.from_json(self._group.metadata_json())
         return self._metadata
@@ -176,8 +176,10 @@ class ZarrGroup:
         if self._node(key) != "array":
             raise KeyError(f"no array {key!r} in {self.location}")
         opened = self._group.array(key)
+        if self._metadata is None:  # the store's documents, kept for offline use (see ZarrReader.open)
+            _reader.volume_metadata_json(self.location, _open_options(self._settings, self.memory_cache), False)
         settings = dict(self._settings, location=f"{self.location}/{key}", group=self.location, level_key=key,
-                        store_metadata=self.metadata)
+                        store_metadata=self._metadata)
         reader = ZarrReader(settings, self.memory_cache, opened)
         self._readers[key] = reader
         return reader

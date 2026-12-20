@@ -235,8 +235,9 @@ class ZarrReader:
                                          memory_cache=memory_cache, threads=threads, connections=connections,
                                          read_mode=read_mode, auth=auth, offline=offline)
         reader = cls(settings, cache)
-        reader._metadata = StoreMetadata.from_json(
-            _reader.volume_metadata_json(reader._store, reader._options))
+        # The store's own documents are read now, so they are kept for offline use; the
+        # catalog, a large manifest to parse, only when the metadata is asked for.
+        _reader.volume_metadata_json(reader._store, reader._options, False)
         return reader
 
     def __getstate__(self):
@@ -270,8 +271,8 @@ class ZarrReader:
 
     @property
     def metadata(self) -> StoreMetadata:
-        """What is known about the volume: its store's ``meta.json`` / ``metadata.json``
-        and the Open Data catalog, read when it was opened."""
+        """What is known about the volume: its store's ``meta.json`` / ``metadata.json``,
+        read when it was opened, and the Open Data catalog, read when first asked for."""
         if self._metadata is None:
             self._metadata = StoreMetadata.from_json(_reader.volume_metadata_json(self._store, self._options))
         return self._metadata

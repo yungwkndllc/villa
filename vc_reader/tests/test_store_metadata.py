@@ -102,6 +102,13 @@ class RemoteMetadataTests(RemoteFixtureCase):
         (self.store / "meta.json").unlink()
         self.assertEqual(open_group(self.location, cache_dir=self.cache, offline=True).voxel_size, 2.0)
 
+    def test_offline_reads_what_an_open_kept(self):
+        # Opening reads the store's documents even when its metadata is never asked for.
+        ZarrReader.open(self.location, level=0, cache_dir=self.cache).flush()
+        _reader.drop_remembered_documents()
+        (self.store / "meta.json").unlink()
+        self.assertEqual(ZarrReader.open(self.location, level=0, cache_dir=self.cache, offline=True).voxel_size, 2.0)
+
 
 if __name__ == "__main__":
     unittest.main()

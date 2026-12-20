@@ -694,11 +694,12 @@ NB_MODULE(_reader, m)
             }
             return text;
         });
-    m.def("volume_metadata_json", [](const std::string& location, const OpenOptions& options) {
+    m.def("volume_metadata_json", [](const std::string& location, const OpenOptions& options, bool catalog) {
         nb::gil_scoped_release release;
-        return vcr::zarr::storeMetadataJson(vcr::zarr::volumeMetadata(location, options)).dump();
-    }, "location"_a, "options"_a,
-       "What is known about the volume at a location, as JSON (see vcr::zarr::volumeMetadata).");
+        return vcr::zarr::storeMetadataJson(vcr::zarr::volumeMetadata(location, options, catalog)).dump();
+    }, "location"_a, "options"_a, "catalog"_a = true,
+       "What is known about the volume at a location, as JSON (see vcr::zarr::volumeMetadata); "
+       "with catalog=False only the store's own documents.");
     m.def("drop_remembered_documents", &vcr::zarr::detail::dropRememberedSourceDocuments,
           "Drops the store files this process remembers, not what the disk caches hold: the state a later "
           "process starts from. For tests.");
