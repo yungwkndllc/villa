@@ -19,6 +19,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <filesystem>
 #include <functional>
 #include <memory>
@@ -62,6 +63,41 @@ TEST_CASE("align_and_extract_umbilicus: GridStore with only single-point paths r
     gs.add({cv::Point(5, 5)});
     auto u = align_and_extract_umbilicus(gs);
     CHECK(std::isnan(u[0]));
+}
+
+// The estimate normalizes with normalized_like_cv in place of cv::normalize, for speed, and its
+// draws are only those of the published estimator if the two agree to the bit, signed zeros
+// included. This holds them to it against the OpenCV the build links: every segment tangent the
+// grid can hold up to 1024 units, the vectors from a candidate to a segment midpoint, unit
+// vectors, and the edges (zero, a norm under DBL_EPSILON, subnormals, huge values).
+TEST_CASE("normalized_like_cv is cv::normalize to the bit")
+{
+    long long checked = 0, differ = 0;
+    const auto check = [&](const cv::Vec2f& v) {
+        cv::Vec2f expected = v;
+        cv::normalize(expected, expected);
+        const cv::Vec2f got = normalized_like_cv(v);
+        ++checked;
+        if (std::memcmp(&expected, &got, sizeof got) != 0 && ++differ <= 5) {
+            MESSAGE("(" << v[0] << ", " << v[1] << "): cv::normalize gives (" << expected[0] << ", "
+                        << expected[1] << "), normalized_like_cv (" << got[0] << ", " << got[1] << ")");
+        }
+    };
+    for (int x = -1024; x <= 1024; ++x) {
+        for (int y = -1024; y <= 1024; ++y) check(cv::Vec2f(float(x), float(y)));
+    }
+    std::mt19937 rng(20261220);
+    std::uniform_real_distribution<float> coord(-20000.0f, 20000.0f), unit(-1.0f, 1.0f);
+    for (int i = 0; i < 300000; ++i) {
+        const cv::Vec2f midpoint(std::floor(coord(rng)) * 0.5f, std::floor(coord(rng)) * 0.5f);
+        check(midpoint - cv::Vec2f(coord(rng), coord(rng)));
+        check(cv::Vec2f(unit(rng), unit(rng)));
+    }
+    for (const float a : {0.0f, -0.0f, 1e-17f, -1e-17f, 1e-30f, 1e-45f, 1e-38f, 1e30f, -3e38f}) {
+        for (const float b : {0.0f, -0.0f, 1e-17f, 1e-45f, 1.0f, -1e30f}) check(cv::Vec2f(a, b));
+    }
+    CHECK(checked > 4000000);
+    CHECK(differ == 0);
 }
 
 // ---------------------------------------------------------------------------------------------

@@ -157,7 +157,7 @@ cv::Vec2f align_and_extract_umbilicus(const GridStore& grid_store, std::optional
         sample_points.emplace_back((float)(p1.x + p2.x) / 2.0f, (float)(p1.y + p2.y) / 2.0f);
 
         cv::Vec2f tangent((float)(p2.x - p1.x), (float)(p2.y - p1.y));
-        cv::normalize(tangent, tangent);
+        tangent = normalized_like_cv(tangent);
         sample_normals.emplace_back(-tangent[1], tangent[0]); // Perpendicular
 
         if (whiten) {
@@ -166,7 +166,7 @@ cv::Vec2f align_and_extract_umbilicus(const GridStore& grid_store, std::optional
             const cv::Vec2f nrm = sample_normals.back();   // a normal goes through W^-T
             cv::Vec2f wn((float)((w11 * nrm[0] - w10 * nrm[1]) / det),
                          (float)((-w01 * nrm[0] + w00 * nrm[1]) / det));
-            cv::normalize(wn, wn);
+            wn = normalized_like_cv(wn);
             sample_normals.back() = wn;
         }
     }
@@ -189,7 +189,7 @@ cv::Vec2f align_and_extract_umbilicus(const GridStore& grid_store, std::optional
             const auto& normal = sample_normals[j];
 
             cv::Vec2f umbilicus_to_segment = cv::Vec2f(point) - candidate_umbilicus;
-            cv::normalize(umbilicus_to_segment, umbilicus_to_segment);
+            umbilicus_to_segment = normalized_like_cv(umbilicus_to_segment);
 
             double cos_angle = umbilicus_to_segment.dot(normal);
             current_score += cos_angle * cos_angle;

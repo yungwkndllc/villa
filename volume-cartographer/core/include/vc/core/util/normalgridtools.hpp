@@ -5,12 +5,32 @@
 #include <opencv2/core.hpp>
 #include <optional>
 #include <cstdint>
+#include <cfloat>
+#include <cmath>
 
 namespace vc {
 namespace core {
 namespace util {
 
 class GridStore;
+
+/**
+ * @brief cv::normalize(v, v) of a 2-vector, to the bit, without its call.
+ *
+ * OpenCV takes the L2 norm in double and divides 1 by it (0 at or under DBL_EPSILON). A scale
+ * within DBL_EPSILON of 1 copies the vector; any other is rounded to float and each component
+ * converted as v * scale + 0 in float. This does the same inline: the umbilicus search normalizes
+ * 10 million vectors per slice, and the library call, which builds and frees Mat headers each
+ * time, was most of its run time.
+ */
+inline cv::Vec2f normalized_like_cv(const cv::Vec2f& v)
+{
+    const double norm = std::sqrt(double(v[0]) * v[0] + double(v[1]) * v[1]);
+    const double scale = norm > DBL_EPSILON ? 1.0 / norm : 0.0;
+    if (std::fabs(scale - 1.0) < DBL_EPSILON) return v;
+    const float s = float(scale);
+    return cv::Vec2f(v[0] * s + 0.0f, v[1] * s + 0.0f);
+}
 
 /**
  * @brief Aligns the normals of a set of QuadSurface segments and extracts an umbilicus point.
