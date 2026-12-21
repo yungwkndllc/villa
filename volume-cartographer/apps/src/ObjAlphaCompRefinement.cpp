@@ -170,7 +170,6 @@ static cv::Mat_<uint8_t> sample(DSReader& reader, const cv::Mat_<cv::Vec3f>& xyz
 float alphacomp_offset(DSReader &reader, cv::Vec3f point, cv::Vec3f normal, float start, float stop, float step, float low, float high, int r)
 {
     int d = 2*r+1;
-    cv::Size size = {d,d};
     cv::Point2i c = {r,r};
 
     float s = copysignf(1.0,step);
@@ -188,25 +187,28 @@ float alphacomp_offset(DSReader &reader, cv::Vec3f point, cv::Vec3f normal, floa
                                                            {dy[0], dy[1], dy[2]}, {normal[0], normal[1], normal[2]}, d, d},
                                           request);
 
+    // The layers are stacked into one image d wide, layer k in rows k * d to k * d + d - 1, and
+    // blurred and mapped to opacity in one pass each. Layer k's centre pixel, at (k * d + r, r),
+    // reads only rows of its own layer through the d x d kernel, and each row and each column is
+    // filtered as in a d x d image of its own, so it gets the opacity a blur of that layer alone
+    // gives, without setting up the filter once per layer.
+    const int count = int(offsets.size());
+    cv::Mat_<float> floatslices(d * count, d);
+    for (std::size_t i = 0; i < floatslices.total(); ++i) {
+        const float v = layers.values[i];
+        floatslices(int(i)) = (std::isnan(v) ? 0.0f : std::clamp(v, 0.0f, 255.0f)) / 255.0f;
+    }
+    cv::Mat_<float> opaq;
+    cv::GaussianBlur(floatslices, opaq, {d,d}, 0);
+    opaq = (opaq-low)/(high-low);
+    opaq = cv::min(opaq,1);
+    opaq = cv::max(opaq,0);
+
     float transparent = 1;
-    cv::Mat_<float> blur(size, 0);
     float integ_z = 0;
-    cv::Mat_<float> floatslice(size);
-    for (std::size_t k = 0; k < offsets.size(); ++k) {
-        for (int i = 0; i < d * d; ++i) {
-            const float v = layers.values[k * std::size_t(d * d) + std::size_t(i)];
-            floatslice(i) = (std::isnan(v) ? 0.0f : std::clamp(v, 0.0f, 255.0f)) / 255.0f;
-        }
-
-        cv::GaussianBlur(floatslice, blur, {d,d}, 0);
-        cv::Mat_<float> opaq_slice = blur;
-
-        opaq_slice = (opaq_slice-low)/(high-low);
-        opaq_slice = cv::min(opaq_slice,1);
-        opaq_slice = cv::max(opaq_slice,0);
-
-        float joint = transparent*opaq_slice(c);
-        integ_z += joint * offsets[k];
+    for (int k = 0; k < count; ++k) {
+        float joint = transparent*opaq(k * d + c.y, c.x);
+        integ_z += joint * offsets[std::size_t(k)];
         transparent = transparent-joint;
     }
 

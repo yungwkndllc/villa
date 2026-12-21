@@ -361,6 +361,40 @@ TEST_CASE("vc_objrefine retains fractional intensities when computing offsets")
     CHECK(z == doctest::Approx(expected).epsilon(1e-5));
 }
 
+TEST_CASE("vc_objrefine blurs each layer of a patch on its own")
+{
+    // The layers of a 5 x 5 patch are blurred in one pass, stacked. Here the volume is 4 z and
+    // each layer is uniform, so its blurred centre is its own value only if the blur stays
+    // inside the layer: a neighbouring layer is 4 brighter or darker.
+    Fixture f;
+    const fs::path volume = f.dir / "zvolume.zarr";
+    vcr::zarr::Writer::create(volume / "0", {.shape = {64, 64, 64}, .chunks = {64, 64, 64}, .compressor = "", .overwrite = true});
+    std::vector<uint8_t> values(64 * 64 * 64);
+    for (size_t z = 0; z < 64; ++z)
+        std::fill_n(values.begin() + std::ptrdiff_t(z * 64 * 64), 64 * 64, uint8_t(4 * z));
+    vcr::zarr::Writer::open(volume / "0").writeRegion({0, 0, 0}, {64, 64, 64}, values.data());
+    std::ofstream(f.dir / "input.obj") << "v 30 30 20.25\nvn 0 0 1\n";
+    std::ofstream(f.dir / "params.json") << R"({"refine": true, "start": 0, "stop": 6,
+        "step": 1, "r": 2, "low": 0, "high": 255, "border_off": 0,
+        "scale_group": "0", "reader_scale": 1})";
+    run(tool("VC_OBJREFINE_BIN") + " \"" + volume.string() + "\" \"" + (f.dir / "input.obj").string() + "\" \"" +
+        (f.dir / "output.obj").string() + "\" \"" + (f.dir / "params.json").string() + "\"", f.dir / "layers.log");
+    std::ifstream output(f.dir / "output.obj");
+    std::string tag;
+    double x, y, z;
+    REQUIRE(bool(output >> tag >> x >> y >> z));
+    REQUIRE(tag == "v");
+    double transparent = 1, offset = 0;
+    for (int k = 0; k <= 6; ++k) {
+        const double joint = transparent * (4 * (20.25 + k)) / 255.0;
+        offset += joint * k;
+        transparent -= joint;
+    }
+    CHECK(x == 30);
+    CHECK(y == 30);
+    CHECK(z == doctest::Approx(20.25 + offset / (1 - transparent + 1e-5)).epsilon(1e-6));
+}
+
 TEST_CASE("vc_grow_seg_from_segments grows a stored surface from stored sources")
 {
     // The growth itself is not repeatable (unseeded rand() and OpenMP), so this
