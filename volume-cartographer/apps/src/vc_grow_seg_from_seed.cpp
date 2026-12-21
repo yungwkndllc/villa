@@ -124,6 +124,15 @@ bool check_existing_segments(const std::filesystem::path& tgt_dir, const cv::Vec
         if (!entry.metadata.bbox) {
             continue;
         }
+        // contains() first tests the point against the surface's bbox, which comes from this
+        // metadata unless its low x is the -1 marker, but bbox() loads the points to get there.
+        // Test the stored bbox here, as contains() would, before opening and loading a surface.
+        const auto& b = *entry.metadata.bbox;
+        const Rect3D stored{{float(b[0]), float(b[1]), float(b[2])}, {float(b[3]), float(b[4]), float(b[5])}};
+        const cv::Vec3f loc = origin;
+        if (stored.low[0] != -1 && !intersect(stored, {loc, loc})) {
+            continue;
+        }
 
         QuadSurface other(entry.location);
         if (contains(other, origin, search_effort)) {
