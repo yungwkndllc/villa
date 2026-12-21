@@ -293,6 +293,28 @@ TEST_CASE("vc_tifxyz2obj omits coarse faces between separate source pieces")
         }
 }
 
+TEST_CASE("vc_tifxyz2obj omits coarse faces between source pieces across a large export")
+{
+    // 110 strips nine cells wide: about 300,000 coarse quads at --keep=25, so the
+    // exporter formats them in many blocks over several batches, and faces
+    // across a gap are dropped in every block. The kept vertices stay numbered
+    // 1..n in file order.
+    Dir dir;
+    cv::Mat_<cv::Vec3f> points(1100, 1100);
+    for (int r = 0; r < points.rows; ++r)
+        for (int c = 0; c < points.cols; ++c)
+            points(r, c) = c % 10 == 3 ? cv::Vec3f(-1.f, -1.f, -1.f)
+                                       : cv::Vec3f(2.f + c, 2.f + r, 30.f + 0.01f * float((r * 7 + c) % 13));
+    QuadSurface(points, {0.5f, 0.5f}).save(dir.path / "strips", true);
+    run(tool("VC_TIFXYZ2OBJ_BIN") + " " + quoted(dir.path / "strips") + " " + quoted(dir.path / "coarse.obj") +
+            " --keep=25",
+        dir.path / "coarse.log");
+    CHECK(readFile(dir.path / "coarse.log").find("skipped") != std::string::npos);
+    const auto coarse = checkObjRecords(readFile(dir.path / "coarse.obj"), false);
+    // 549 x 549 coarse quads; the 110 columns of them that cross a gap are dropped.
+    CHECK(coarse.faces == 2 * (549 - 110) * 549);
+}
+
 TEST_CASE("vc_tifxyz2obj does not publish an OBJ with no supported coarse face")
 {
     Dir dir;

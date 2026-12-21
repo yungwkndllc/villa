@@ -14,6 +14,7 @@
 #include <charconv>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <iomanip>
 #include <initializer_list>
 #include <iostream>
@@ -294,9 +295,10 @@ static bool surf_write_obj(QuadSurface *surf, const std::filesystem::path &out_f
         std::cout << "      (meta scale = [" << s[0] << ", " << s[1] << "])\n";
     }
 
-    // Each quad's new vertices precede its retained faces.
-    std::string text;
-    const auto write_face = [&](const cv::Vec3i& face) {
+    // Each quad's new vertices precede its retained faces. The quads are formatted
+    // in blocks on all threads, each block into its own string, and the blocks are
+    // written in quad order: the same text as one pass over the quads.
+    const auto write_face = [&](std::string& text, const cv::Vec3i& face) {
         if (!supported_face(components, mesh, face)) return;
         // same index for v/vt/vn (1-based)
         text += 'f';
@@ -310,23 +312,52 @@ static bool surf_write_obj(QuadSurface *surf, const std::filesystem::path &out_f
         }
         text += '\n';
     };
-    std::size_t written = 0;
-    for (std::size_t f = 0; f + 1 < mesh.faces.size(); f += 2) {
-        const cv::Vec3i& a = mesh.faces[f];
-        const cv::Vec3i& b = mesh.faces[f + 1];
-        const std::size_t last = std::max({a[0], a[1], a[2], b[2]});
-        for (; written <= last; ++written) {
-            if (!face_ids.empty() && face_ids[written] < 0) continue;
-            write_vertex(text, points, normals, mesh.cells[written], normalize_uv, uv_fac_x, uv_fac_y);
-        }
-        write_face(a);
-        write_face(b);
-        if (text.size() >= (std::size_t(1) << 20)) {
-            out.write(text.data(), std::streamsize(text.size()));
-            text.clear();
-        }
+    // Quad q writes the vertices from the end of the ones before it up to the
+    // highest index it uses, so a block starting at quad q starts its vertices at
+    // `firstVertex`, the running maximum over the quads before it, plus one.
+    const std::size_t quads = mesh.faces.size() / 2;
+    constexpr std::size_t blockQuads = std::size_t(1) << 12;  // about 1 MiB of text
+    constexpr std::size_t batchBlocks = 32;
+    const std::size_t blocks = (quads + blockQuads - 1) / blockQuads;
+    std::vector<std::size_t> firstVertex(blocks, 0);
+    for (std::size_t q = 0, written = 0; q < quads; ++q) {
+        if (q % blockQuads == 0) firstVertex[q / blockQuads] = written;
+        const cv::Vec3i& a = mesh.faces[2 * q];
+        const cv::Vec3i& b = mesh.faces[2 * q + 1];
+        written = std::max<std::size_t>(written, std::size_t(std::max({a[0], a[1], a[2], b[2]})) + 1);
     }
-    out.write(text.data(), std::streamsize(text.size()));
+    // One batch is written while the next is formatted.
+    std::vector<std::string> texts[2];
+    std::future<void> writing;
+    for (std::size_t batch = 0, side = 0; batch < blocks; batch += batchBlocks, side ^= 1) {
+        const std::size_t count = std::min(batchBlocks, blocks - batch);
+        std::vector<std::string>& batchTexts = texts[side];
+        batchTexts.resize(count);
+#pragma omp parallel for schedule(dynamic, 1)
+        for (std::ptrdiff_t k = 0; k < std::ptrdiff_t(count); ++k) {
+            std::string& text = batchTexts[std::size_t(k)];
+            text.clear();
+            const std::size_t block = batch + std::size_t(k);
+            std::size_t written = firstVertex[block];
+            for (std::size_t q = block * blockQuads; q < std::min(quads, (block + 1) * blockQuads); ++q) {
+                const cv::Vec3i& a = mesh.faces[2 * q];
+                const cv::Vec3i& b = mesh.faces[2 * q + 1];
+                const std::size_t last = std::max({a[0], a[1], a[2], b[2]});
+                for (; written <= last; ++written) {
+                    if (!face_ids.empty() && face_ids[written] < 0) continue;
+                    write_vertex(text, points, normals, mesh.cells[written], normalize_uv, uv_fac_x, uv_fac_y);
+                }
+                write_face(text, a);
+                write_face(text, b);
+            }
+        }
+        if (writing.valid()) writing.get();
+        writing = std::async(std::launch::async, [&out, &batchTexts] {
+            for (const std::string& text : batchTexts)
+                out.write(text.data(), std::streamsize(text.size()));
+        });
+    }
+    if (writing.valid()) writing.get();
     return true;
 }
 
