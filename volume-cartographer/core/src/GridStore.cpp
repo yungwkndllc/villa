@@ -737,7 +737,11 @@ private:
 
     std::shared_ptr<std::vector<cv::Point>> get_points_from_offset(size_t offset) const {
         auto seglist = get_seglist_from_offset(offset);
-        auto points = seglist->get();
+        bool decoded = false;
+        auto points = seglist->get(&decoded);
+        // Only a decode grows the entry's bytes; get_seglist_from_offset already marked it used.
+        if (!decoded)
+            return points;
 
         std::lock_guard<std::mutex> lock(seglist_mutex_);
         auto it = seglist_cache_.find(offset);

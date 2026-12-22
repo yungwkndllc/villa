@@ -36,9 +36,11 @@
     LineSegList(cv::Point start_point, const int8_t* data, size_t size)
         : start_point_(start_point), compressed_data_ptr_(data), compressed_data_size_(size) {}
 
-    std::shared_ptr<std::vector<cv::Point>> get() {
+    // The points, decoded on first use; `decoded` (optional) says whether this call decoded them.
+    std::shared_ptr<std::vector<cv::Point>> get(bool* decoded = nullptr) {
         std::lock_guard<std::mutex> lock(mutex_);
         std::shared_ptr<std::vector<cv::Point>> points_ptr = points_cache_;
+        if (decoded) *decoded = !points_ptr;
         if (!points_ptr) {
             points_ptr = std::make_shared<std::vector<cv::Point>>();
             points_ptr->push_back(start_point_);

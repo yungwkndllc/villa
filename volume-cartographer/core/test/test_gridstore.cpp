@@ -173,6 +173,41 @@ TEST_CASE("save / load round-trips data")
     std::filesystem::remove(path);
 }
 
+TEST_CASE("a loaded store counts a path's decoded points once, on first read")
+{
+    const auto path = tmpPath("decoded_bytes.bin");
+    std::filesystem::remove(path);
+    {
+        GridStore gs(cv::Rect(0, 0, 100, 100), 10);
+        gs.add(diagonal(20, 1, 1, {0, 0}));
+        gs.add(diagonal(20, 1, 1, {50, 50}));
+        gs.save(path);
+    }
+
+    GridStore loaded(path);
+    CHECK(loaded.cacheStats().decodedPathBytes == 0);
+    const auto first = loaded.get(cv::Rect(0, 0, 10, 10));
+    REQUIRE(first.size() == 1);
+    REQUIRE(first[0]);
+    CHECK(*first[0] == diagonal(20));
+    const auto decoded = loaded.cacheStats().decodedPathBytes;
+    CHECK(decoded >= 20 * sizeof(cv::Point));
+
+    GridStore::QueryScratch scratch;
+    for (int pass = 0; pass < 3; ++pass) {
+        loaded.forEach(cv::Rect(0, 0, 10, 10), scratch, [](const std::shared_ptr<std::vector<cv::Point>>&) {});
+        REQUIRE(scratch.results.size() == 1);
+        CHECK(scratch.results[0] == first[0]);  // the decoded points, not a new copy
+        CHECK(loaded.cacheStats().decodedPathBytes == decoded);
+    }
+
+    // The other path adds its own points.
+    REQUIRE(loaded.get(cv::Rect(50, 50, 10, 10)).size() == 1);
+    CHECK(loaded.cacheStats().decodedPathBytes > decoded);
+
+    std::filesystem::remove(path);
+}
+
 TEST_CASE("save with default options compiles & roundtrips")
 {
     const auto path = tmpPath("save_default.bin");
