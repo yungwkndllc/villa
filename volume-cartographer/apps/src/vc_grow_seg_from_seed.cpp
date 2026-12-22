@@ -34,6 +34,7 @@
 #include <fstream>
 #include <limits>
 #include <optional>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 #include <vc_object_store/objects/StoreReader.hpp>
@@ -107,6 +108,15 @@ std::string time_str()
     return oss.str();
 }
 
+// Whether contains() would reject loc on the surface's bbox, tested on the bbox its metadata
+// stores: contains() tests the bbox before searching, but bbox() loads the points to get it.
+// A stored bbox whose low x is the -1 marker is not the surface's bbox, so rejects nothing.
+static bool stored_bbox_excludes(const vcr::tifxyz::Bounds& b, const cv::Vec3f& loc)
+{
+    const Rect3D stored{{float(b[0]), float(b[1]), float(b[2])}, {float(b[3]), float(b[4]), float(b[5])}};
+    return stored.low[0] != -1 && !intersect(stored, {loc, loc});
+}
+
 // The tifxyz surfaces in tgt_dir named with the prefix: vc_reader lists the directories
 // holding one (a directory missing a coordinate file is not listed; one whose metadata
 // cannot be read is skipped with a message). Only surfaces with a bbox can be compared.
@@ -124,13 +134,7 @@ bool check_existing_segments(const std::filesystem::path& tgt_dir, const cv::Vec
         if (!entry.metadata.bbox) {
             continue;
         }
-        // contains() first tests the point against the surface's bbox, which comes from this
-        // metadata unless its low x is the -1 marker, but bbox() loads the points to get there.
-        // Test the stored bbox here, as contains() would, before opening and loading a surface.
-        const auto& b = *entry.metadata.bbox;
-        const Rect3D stored{{float(b[0]), float(b[1]), float(b[2])}, {float(b[3]), float(b[4]), float(b[5])}};
-        const cv::Vec3f loc = origin;
-        if (stored.low[0] != -1 && !intersect(stored, {loc, loc})) {
+        if (stored_bbox_excludes(*entry.metadata.bbox, origin)) {
             continue;
         }
 
@@ -434,6 +438,7 @@ static int run_main(int argc, char *argv[])
 
     std::unordered_map<std::string,QuadSurface*> surfs;
     std::vector<QuadSurface*> surfs_v;
+    std::unordered_map<const QuadSurface*, vcr::tifxyz::Bounds> stored_bboxes;
     QuadSurface *src;
 
     //expansion mode
@@ -472,6 +477,7 @@ static int run_main(int argc, char *argv[])
 
             surfs[name] = sm;
             surfs_v.push_back(sm);
+            stored_bboxes.emplace(sm, *entry.metadata.bbox);
         }
 
         if (!store && !surfs.size()) {
@@ -578,6 +584,8 @@ static int run_main(int argc, char *argv[])
             count_overlap = 0;
             for(auto comp : surfs_v) {
                 if (comp == src)
+                    continue;
+                if (stored_bbox_excludes(stored_bboxes.at(comp), origin))
                     continue;
                 if (contains(*comp, origin, search_effort))
                     count_overlap++;

@@ -26,6 +26,7 @@
 
 #include <opencv2/core.hpp>
 
+#include <algorithm>
 #include <atomic>
 #include <cstdlib>
 #include <regex>
@@ -131,21 +132,64 @@ TEST_CASE("vc_grow_seg_from_seed grows into and resumes from an object store")
     fs::remove_all(dir, ignored);
 }
 
-TEST_CASE("A random seed avoids an existing surface and does not open one whose bbox is elsewhere")
+namespace {
+// Random seeds start in [128, 192) on each axis of a volume over 384 voxels wide. Only that
+// band is written: a one-voxel sheet at z = 162, which reads >= 128 only within half a voxel
+// of it.
+fs::path writeSeedBand(const fs::path& dir)
 {
-    const char* tool = std::getenv("VC_GROW_SEG_FROM_SEED_BIN");
-    REQUIRE(tool);
-    const fs::path dir = fs::temp_directory_path() / ("vc-grow-random-" + util::newUuid());
-    fs::create_directories(dir);
-    // Random seeds start in [128, 192) on each axis of a volume over 384 voxels wide. Only
-    // that band is written: a one-voxel sheet at z = 162, which reads >= 128 only within
-    // half a voxel of it.
     const fs::path volume = dir / "volume.zarr";
     vcr::zarr::Writer::create(volume / "0", {.shape = {448, 448, 448}, .chunks = {64, 64, 64}, .compressor = "", .overwrite = true});
     std::ofstream(volume / "meta.json") << nlohmann::json{{"type", "vol"}, {"uuid", "test-volume"}, {"name", "test-volume"}, {"format", "zarr"}, {"width", 448}, {"height", 448}, {"slices", 448}, {"voxelsize", 1.0}}.dump();
     std::vector<uint8_t> band(64 * 192 * 192, 0);
     std::fill_n(band.begin() + size_t(162 - 128) * 192 * 192, 192 * 192, uint8_t(255));
     vcr::zarr::Writer::open(volume / "0").writeRegion({128, 64, 64}, {64, 192, 192}, band.data());
+    return volume;
+}
+
+// A plane over the whole sheet, shifted by `offset`: unshifted, every voxel bright enough to
+// seed lies on it. Its first and last rows, outside the written band, bend 2 voxels off it so
+// that its bbox is not flat in z, which contains() would take as missing points half a voxel
+// off the plane.
+QuadSurface sheetPlane(float offset = 0.f)
+{
+    cv::Mat_<cv::Vec3f> points(57, 57);
+    for (int r = 0; r < points.rows; ++r)
+        for (int c = 0; c < points.cols; ++c)
+            points(r, c) = {offset + 8.f * c, offset + 8.f * r, offset + (r == 0 ? 160.f : r == points.rows - 1 ? 164.f : 162.f)};
+    return QuadSurface(points, {0.125f, 0.125f});
+}
+
+// Runs vc_grow_seg_from_seed with a fixed seed into `target` and returns its output.
+std::string growInto(const fs::path& volume, const fs::path& params, const fs::path& target, const fs::path& log)
+{
+    const char* tool = std::getenv("VC_GROW_SEG_FROM_SEED_BIN");
+    REQUIRE(tool);
+    const std::string command = std::string("\"") + tool + "\" --volume \"" + volume.string() + "\" --params \"" +
+        params.string() + "\" --rng-seed 1 --target-dir \"" + target.string() + "\" > \"" + log.string() + "\" 2>&1";
+    const int status = std::system(command.c_str());
+    std::stringstream output;
+    output << std::ifstream(log).rdbuf();
+    INFO(output.str());
+    REQUIRE(status == 0);
+    return output.str();
+}
+
+// The directories in `target` other than the given surfaces: the surfaces a run grew.
+int grownIn(const fs::path& target, const std::vector<std::string>& existing)
+{
+    int count = 0;
+    for (const auto& entry : fs::directory_iterator(target))
+        if (std::find(existing.begin(), existing.end(), entry.path().filename().string()) == existing.end()) ++count;
+    return count;
+}
+}
+
+TEST_CASE("A random seed avoids an existing surface and does not open one whose bbox is elsewhere")
+{
+    const fs::path dir = fs::temp_directory_path() / ("vc-grow-random-" + util::newUuid());
+    fs::create_directories(dir);
+    const fs::path volume = writeSeedBand(dir);
 
     // A surface whose bbox is far from the volume, with coordinate files that cannot be read.
     const fs::path far = dir / "far" / "auto_grown_far";
@@ -153,46 +197,41 @@ TEST_CASE("A random seed avoids an existing surface and does not open one whose 
     std::ofstream(far / "meta.json") << nlohmann::json{{"format", "tifxyz"}, {"type", "seg"}, {"uuid", "auto_grown_far"}, {"scale", {0.125, 0.125}},
                                                        {"bbox", {{5000, 5000, 5000}, {6000, 6000, 6000}}}}.dump();
     for (const char* name : {"x.tif", "y.tif", "z.tif"}) std::ofstream(far / name) << "not a tif";
-    // A plane over the whole sheet: every voxel bright enough to seed lies on it. Its first
-    // and last rows, outside the written band, bend 2 voxels off it so that its bbox is not
-    // flat in z, which contains() would take as missing points half a voxel off the plane.
-    cv::Mat_<cv::Vec3f> points(57, 57);
-    for (int r = 0; r < points.rows; ++r)
-        for (int c = 0; c < points.cols; ++c)
-            points(r, c) = {8.f * c, 8.f * r, r == 0 ? 160.f : r == points.rows - 1 ? 164.f : 162.f};
-    QuadSurface plane(points, {0.125f, 0.125f});
-
     std::ofstream(dir / "params.json") << nlohmann::json{{"generations", 2}, {"thread_limit", 1}, {"min_area_cm", 0}}.dump();
-    const auto grow = [&](const fs::path& target, const fs::path& log) {
-        const std::string command = std::string("\"") + tool + "\" --volume \"" + volume.string() + "\" --params \"" +
-            (dir / "params.json").string() + "\" --rng-seed 1 --target-dir \"" + target.string() + "\" > \"" + log.string() + "\" 2>&1";
-        const int status = std::system(command.c_str());
-        std::stringstream output;
-        output << std::ifstream(log).rdbuf();
-        INFO(output.str());
-        REQUIRE(status == 0);
-        return output.str();
-    };
-    const auto grown = [](const fs::path& target) {
-        int count = 0;
-        for (const auto& entry : fs::directory_iterator(target))
-            if (entry.path().filename() != "auto_grown_far" && entry.path().filename() != "auto_grown_plane") ++count;
-        return count;
-    };
 
     // The far surface alone: a seed is found and grown without opening it.
-    grow(dir / "far", dir / "far.log");
-    CHECK(grown(dir / "far") == 1);
+    growInto(volume, dir / "params.json", dir / "far", dir / "far.log");
+    CHECK(grownIn(dir / "far", {"auto_grown_far"}) == 1);
 
     // With the plane as well, every seed candidate overlaps it.
     const fs::path both = dir / "both";
     fs::create_directories(both);
     fs::copy(far, both / "auto_grown_far");
-    plane.save(both / "auto_grown_plane", true);
-    const auto output = grow(both, dir / "both.log");
+    sheetPlane().save(both / "auto_grown_plane", true);
+    const auto output = growInto(volume, dir / "params.json", both, dir / "both.log");
     CHECK(output.find("Found overlapping segment at location: " + (both / "auto_grown_plane").string()) != std::string::npos);
     CHECK(output.find("Could not find valid non-overlapping seed location") != std::string::npos);
-    CHECK(grown(both) == 0);
+    CHECK(grownIn(both, {"auto_grown_far", "auto_grown_plane"}) == 0);
+    std::error_code ignored;
+    fs::remove_all(dir, ignored);
+}
+
+TEST_CASE("Expansion counts the surfaces a seed lies on and passes over those whose bbox is elsewhere")
+{
+    const fs::path dir = fs::temp_directory_path() / ("vc-grow-expansion-" + util::newUuid());
+    const fs::path target = dir / "surfaces";
+    fs::create_directories(target);
+    const fs::path volume = writeSeedBand(dir);
+    // Two copies of the plane, so a seed on one lies on the other, and the plane moved far
+    // from the volume, which no seed lies on.
+    sheetPlane().save(target / "auto_grown_a", true);
+    sheetPlane().save(target / "auto_grown_b", true);
+    sheetPlane(5000.f).save(target / "auto_grown_far", true);
+    std::ofstream(dir / "params.json") << nlohmann::json{{"mode", "expansion"}, {"generations", 2}, {"thread_limit", 1}, {"min_area_cm", 0}}.dump();
+
+    const auto output = growInto(volume, dir / "params.json", target, dir / "expansion.log");
+    CHECK(output.find("with overlap 1\n") != std::string::npos);
+    CHECK(grownIn(target, {"auto_grown_a", "auto_grown_b", "auto_grown_far"}) == 1);
     std::error_code ignored;
     fs::remove_all(dir, ignored);
 }
