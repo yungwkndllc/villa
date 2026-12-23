@@ -226,6 +226,10 @@ static RenderSurface renderSurface(const QuadSurface& surf, vcr::grid::Interpola
     return r;
 }
 
+// --accum slices of at most kAccumGroupedSteps sub-steps are sampled kAccumRunLayers
+// layers to a request (renderTiles).
+constexpr std::size_t kAccumGroupedSteps = 8, kAccumRunLayers = 64;
+
 // A tile's layers at `offsets` along the (--flip-normals: negated) normal, linear or
 // nearest, optionally reduced to one image; NaN where the surface has no point.
 static vcr::grid::Result sampleTile(const RenderSurface& surface, const vcr::grid::Raster& raster,
@@ -472,6 +476,30 @@ static void renderTiles(
             if (isComposite) {
                 // Composite mode: nearest voxels, always u8 (the caller rejects uint16 sources).
                 slices = {toImage<uint8_t>(sampleTile(surface, raster, volume, type, compositeOffsets, 0, compositeMethod), 0)};
+            } else if (accumMethod && sps <= kAccumGroupedSteps && !vc::cuda::toolReaderOf(volume)) {
+                // Few sub-steps per slice: sample runs of slices' sub-steps in one request each,
+                // so the tile's surface points are found once per run instead of once per
+                // slice, then reduce each slice's sub-steps as its own composite request would
+                // (composite::reduce: the same reducer over the same layers). With many
+                // sub-steps the points are a small share and the streamed composite is faster.
+                const int run = int(kAccumRunLayers / sps);
+                for (int z0 = 0; z0 < numSlices; z0 += run) {
+                    const int z1 = std::min(numSlices, z0 + run);
+                    const std::vector<float> steps(allOffsets.begin() + std::ptrdiff_t(std::size_t(z0) * sps),
+                                                   allOffsets.begin() + std::ptrdiff_t(std::size_t(z1) * sps));
+                    const auto layers = sampleTile(surface, raster, volume, type, steps, 1, std::nullopt);
+                    const std::size_t n = std::size_t(layers.width) * std::size_t(layers.height);
+                    vcr::grid::Result reduced;
+                    reduced.width = layers.width;
+                    reduced.height = layers.height;
+                    reduced.layers = 1;
+                    reduced.values.resize(n);
+                    for (int zi = z0; zi < z1; ++zi) {
+                        vcr::composite::reduce(layers.values.data() + std::size_t(zi - z0) * sps * n, sps, n,
+                                               *accumMethod, reduced.values.data());
+                        slices.push_back(toImage<T>(reduced, 0));
+                    }
+                }
             } else if (accumMethod) {
                 for (int zi = 0; zi < numSlices; ++zi) {
                     const std::vector<float> steps(allOffsets.begin() + std::ptrdiff_t(zi * sps),

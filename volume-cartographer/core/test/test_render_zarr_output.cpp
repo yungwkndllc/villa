@@ -352,3 +352,73 @@ TEST_CASE("vc_render_tifxyz checks --voxel-size against the volume's own size")
     std::error_code ignored;
     fs::remove_all(root, ignored);
 }
+
+TEST_CASE("vc_render_tifxyz --accum reduces each slice's sub-steps")
+{
+    const char* renderer = std::getenv("VC_RENDER_TIFXYZ_BIN");
+    REQUIRE(renderer);
+    const auto root = fs::temp_directory_path() /
+                      ("vc-render-accum-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    // Voxels 10 + 8z: linear in z, so every sample and every reduction below is exact.
+    const auto volume = root / "volume";
+    vcr::zarr::createGroup(volume);
+    auto writer = vcr::zarr::Writer::create(volume / "0", {.shape = {16, 48, 48}, .chunks = {16, 48, 48}, .dtype = "|u1", .compressor = ""});
+    std::vector<std::uint8_t> voxels(std::size_t(16 * 48 * 48));
+    for (int z = 0; z < 16; ++z) std::fill_n(voxels.data() + std::size_t(z) * 48 * 48, 48 * 48, std::uint8_t(10 + 8 * z));
+    writer.writeChunk({0, 0, 0}, voxels.data(), voxels.size());
+
+    const int width = 40, height = 40;
+    const auto surface = root / "surface";
+    fs::create_directories(surface);
+    writeSurfaceAxis(surface / "x.tif", height, width, [](int, int x) { return float(x + 4); });
+    writeSurfaceAxis(surface / "y.tif", height, width, [](int y, int) { return float(y + 4); });
+    writeSurfaceAxis(surface / "z.tif", height, width, [](int, int) { return 8.0f; });
+    std::ofstream(surface / "meta.json") << nlohmann::json{
+        {"format", "tifxyz"}, {"type", "seg"}, {"uuid", "surface"}, {"scale", {1, 1}},
+        {"bbox", {{4, 4, 8}, {width + 3, height + 3, 8}}}}.dump();
+
+    // 20 slices 0.5 apart, each of 4 sub-steps 0.125 apart (at base + 0, .125, .25, .375).
+    const int slices = 20;
+    for (const std::string method : {"mean", "max", "median"}) {
+        CAPTURE(method);
+        const auto out = root / ("render-" + method);
+        const std::string command = std::string("OMP_NUM_THREADS=2 \"") + renderer + "\" -v \"" + volume.string() + "\" -s \"" +
+            surface.string() + "\" -g 0 --scale 1 --num-slices " + std::to_string(slices) +
+            " --slice-step 0.5 --accum 0.125 --accum-type " + method +
+            " --zarr-compressor none --pyramid false --zarr-output \"" + out.string() + "\" > \"" + (root / "log.txt").string() + "\" 2>&1";
+        const int status = std::system(command.c_str());
+        if (status != 0) {
+            std::ifstream log(root / "log.txt");
+            MESSAGE(command << "\n" << std::string(std::istreambuf_iterator<char>(log), {}));
+        }
+        REQUIRE(status == 0);
+        const auto rendered = readLevel(out / "0");
+        REQUIRE(rendered.shape == vcr::Index{slices, height, width});
+        // Slice z samples depth 8 + s(base + step) for its sub-steps, s = +-1 the normal's
+        // sign; the value there is 74 + 8 s(base + step), rounded to nearest, ties to even.
+        const auto expected = [&](int s, int z) {
+            const double base = (z - 0.5 * (slices - 1)) * 0.5;
+            std::array<double, 4> values{};
+            for (int k = 0; k < 4; ++k) values[k] = 74.0 + 8.0 * s * (base + 0.125 * k);
+            std::sort(values.begin(), values.end());
+            const double v = method == "max" ? values[3] : (values[0] + values[1] + values[2] + values[3]) / 4.0;
+            return std::uint8_t(std::nearbyint(method == "median" ? (values[1] + values[2]) / 2.0 : v));
+        };
+        const int s = rendered.bytes[0] == expected(1, 0) ? 1 : -1;
+        // Raster pixels sit halfway between vertices: the last row and column have no point (0).
+        for (int z = 0; z < slices; ++z) {
+            CAPTURE(z);
+            const auto* slice = rendered.bytes.data() + std::size_t(z) * height * width;
+            bool interior = true, edge = true;
+            for (int y = 0; y < height; ++y)
+                for (int x = 0; x < width; ++x) {
+                    const auto v = slice[std::size_t(y) * width + x];
+                    if (y + 1 < height && x + 1 < width) interior = interior && v == expected(s, z);
+                    else edge = edge && (v == 0 || v == expected(s, z));
+                }
+            CHECK(interior);
+            CHECK(edge);
+        }
+    }
+    fs::remove_all(root);
+}
