@@ -150,14 +150,24 @@ struct CpuWorkspace {
     std::unique_ptr<float[]> z=std::make_unique_for_overwrite<float[]>(4*zcount);
     std::unique_ptr<float[]> y=std::make_unique_for_overwrite<float[]>(6*ycount);
     std::vector<float> mags=std::vector<float>(count);
-    template<class T> void prepare(const T* src,CpuPatch& patch) {
-        float* g=patch.gradients.get();
+    // The six filtered gradients of an nz*ny*nx box of sites (each at most `sites`),
+    // from the ZYX source box of 3n+10 voxels per axis around them: site (z,y,x) sits
+    // at source voxel 3*(z,y,x)+6, and channel c of it goes to
+    // out[((c*nz+z)*ny+y)*nx+x]. A site's floats depend only on the 13 voxels per
+    // axis around it, added in a fixed order, so every box that holds that
+    // neighbourhood gives the same floats: a patch is one such box.
+    template<class T> void filter(const T* src,int nz,int ny,int nx,float* out) {
+        if(nz<1 || ny<1 || nx<1 || nz>sites || ny>sites || nx>sites)
+            throw std::invalid_argument("sheet normal site box must be 1 to 33 sites per axis");
+        const int dy=3*ny+10, dx=3*nx+10;
+        const int zc_count=nz*dy*dx, yc_count=nz*ny*dx;
         // z filter, all four channels from one pass over each source plane, a block of
         // voxels at a time held in registers. Every output adds its taps in the same
         // order as one channel at a time would; an exactly zero tap adds +0 or -0 to a
         // sum that is never -0, which leaves it unchanged, so those taps are skipped.
-        constexpr int plane=width*width, block=64;
-        for(int zz=0;zz<sites;++zz) for(int i0=0;i0<plane;i0+=block) {
+        const int plane=dy*dx;
+        constexpr int block=64;
+        for(int zz=0;zz<nz;++zz) for(int i0=0;i0<plane;i0+=block) {
             const int n=std::min(block,plane-i0);
             float acc[4][block]{};
             float scaled[block];
@@ -170,28 +180,37 @@ struct CpuWorkspace {
                     for(int i=0;i<n;++i) acc[c][i]+=w*scaled[i];
                 }
             }
-            for(int c=0;c<4;++c) std::copy_n(acc[c],n,z.get()+c*zcount+zz*plane+i0);
+            for(int c=0;c<4;++c) std::copy_n(acc[c],n,z.get()+c*zc_count+zz*plane+i0);
         }
-        for(int c=0;c<6;++c) for(int zz=0;zz<sites;++zz) for(int yy=0;yy<sites;++yy) {
+        for(int c=0;c<6;++c) for(int zz=0;zz<nz;++zz) for(int yy=0;yy<ny;++yy) {
             int scale=c/3, axis=c%3, zc=2*scale+(axis==2), yc=2*scale+(axis==1);
-            float* dst=y.get()+c*ycount+(zz*sites+yy)*width;
-            std::fill_n(dst,width,0.f);
+            float* dst=y.get()+c*yc_count+(zz*ny+yy)*dx;
+            std::fill_n(dst,dx,0.f);
             for(int j=0;j<13;++j) {
                 const float w=k.taps[yc][j];
                 if(w==0.f) continue;  // adds a signed zero to a sum that is never -0
-                const float* row=z.get()+zc*zcount+(zz*width+3*yy+j)*width;
-                for(int xx=0;xx<width;++xx) dst[xx]+=w*row[xx];
+                const float* row=z.get()+zc*zc_count+(zz*dy+3*yy+j)*dx;
+                for(int xx=0;xx<dx;++xx) dst[xx]+=w*row[xx];
             }
         }
-        for(int c=0;c<6;++c) for(int i=0;i<count;++i) {
-            int xc=2*(c/3)+(c%3==0), x=i%sites, row=i/sites;
+        const int n=nz*ny*nx;
+        for(int c=0;c<6;++c) for(int i=0;i<n;++i) {
+            int xc=2*(c/3)+(c%3==0), x=i%nx, row=i/nx;
             float value=0;
-            for(int j=0;j<13;++j) value+=k.taps[xc][j]*y[c*ycount+row*width+3*x+j];
-            g[c*count+i]=value;
+            for(int j=0;j<13;++j) value+=k.taps[xc][j]*y[c*yc_count+row*dx+3*x+j];
+            out[c*n+i]=value;
         }
+    }
+    // The patch's floor: the median second-scale gradient magnitude, given its gradients.
+    void finish(CpuPatch& patch) {
+        const float* g=patch.gradients.get();
         for(int i=0;i<count;++i) mags[i]=magnitude(g[3*count+i],g[4*count+i],g[5*count+i]);
         std::nth_element(mags.begin(),mags.begin()+count/2,mags.end());
         patch.floor=std::max(mags[count/2],1e-8f);
+    }
+    template<class T> void prepare(const T* src,CpuPatch& patch) {
+        filter(src,sites,sites,sites,patch.gradients.get());
+        finish(patch);
     }
 };
 

@@ -98,6 +98,33 @@ int main()
             std::cerr << "image " << kind << ": filtered gradients differ from the reference\n";
             return 1;
         }
+        // Any box of sites, filtered from just the voxels around it, gives the
+        // patch's floats for those sites (callers share blocks between patches).
+        const int boxes[][6] = {{0, 0, 0, 33, 33, 33}, {0, 0, 0, 16, 16, 16}, {17, 1, 9, 16, 16, 16},
+                                {32, 32, 32, 1, 1, 1}, {5, 20, 11, 3, 13, 22}};
+        for (const auto& box : boxes) {
+            const int dz = 3 * box[3] + 10, dy = 3 * box[4] + 10, dx = 3 * box[5] + 10;
+            std::vector<uint8_t> source(std::size_t(dz) * dy * dx);
+            for (int z = 0; z < dz; ++z)
+                for (int y = 0; y < dy; ++y)
+                    for (int x = 0; x < dx; ++x)
+                        source[(std::size_t(z) * dy + y) * dx + x] =
+                            image[(std::size_t(3 * box[0] + z) * width + 3 * box[1] + y) * width + 3 * box[2] + x];
+            const std::size_t sitesInBox = std::size_t(box[3]) * box[4] * box[5];
+            std::vector<float> filtered(6 * sitesInBox);
+            workspace.filter(source.data(), box[3], box[4], box[5], filtered.data());
+            for (int c = 0; c < 6; ++c)
+                for (int z = 0; z < box[3]; ++z)
+                    for (int y = 0; y < box[4]; ++y)
+                        for (int x = 0; x < box[5]; ++x) {
+                            const float a = filtered[c * sitesInBox + (std::size_t(z) * box[4] + y) * box[5] + x];
+                            const float b = g[c * count + ((box[0] + z) * sites + box[1] + y) * sites + box[2] + x];
+                            if (std::memcmp(&a, &b, sizeof a) != 0) {
+                                std::cerr << "image " << kind << ": a box of sites differs from the patch\n";
+                                return 3;
+                            }
+                        }
+        }
         for (const auto& center : centers) {
             float got[4], want[4];
             patch.evaluate(center, got);
