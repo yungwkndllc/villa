@@ -100,6 +100,16 @@ void verify(bool gpu) {
         }
         Scratch scratch;Traces paths,repeat;Stats stats;
         trace(input.data(),h,w,out.data(),&paths,scratch,&stats);
+        // Seeds, in scan order: non-zero distances that no pixel of their clipped 3x3 window exceeds.
+        std::vector<std::uint8_t> distance(n);vcr::distance::manhattan(input.data(),distance.data(),{h,w});
+        std::vector<Point> seeds;
+        for(int y=0;y<int(h);++y)for(int x=0;x<int(w);++x){
+            const auto v=distance[y*w+x];bool maximum=v!=0;
+            for(int yy=y-1;yy<=y+1;++yy)for(int xx=x-1;xx<=x+1;++xx)
+                if(yy>=0&&xx>=0&&yy<int(h)&&xx<int(w)&&distance[yy*w+xx]>v)maximum=false;
+            if(maximum)seeds.push_back({x,y});
+        }
+        CHECK(scratch.seedPoints==seeds && stats.seedCount==seeds.size());
         trace(input.data(),h,w,again.data(),&repeat,scratch);CHECK(paths==repeat);CHECK(std::equal(out.begin(),out.begin()+n,again.begin()));
         trace(input.data(),h,w,nullptr,&repeat,scratch);CHECK(paths==repeat);
         std::vector<std::uint8_t> padded(h*(w+5),0);
