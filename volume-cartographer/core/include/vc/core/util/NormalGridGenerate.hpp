@@ -188,32 +188,48 @@ inline void distributeChunk(
     const int H = chunkShape[1];
     const int W = chunkShape[2];
     const auto* chunk = reinterpret_cast<const uint8_t*>(chunkBytes);
+    // Which slices got a surface voxel, published once at the end: the flags are
+    // shared by every worker.
+    std::vector<uint8_t> any(targets.size(), 0);
 
     for (int lz = 0; lz < validD; ++lz) {
-        for (int ly = 0; ly < validH; ++ly) {
-            const uint8_t* row = chunk + (lz * H + ly) * W;
+        if constexpr (Dir == NormalGridSliceDirection::YZ) {
+            // The slice changes along a chunk row (local = lx); a chunk column (ly) is a
+            // slice row (lz) segment, so walk the plane column by column.
+            const uint8_t* plane = chunk + lz * H * W;
             for (int lx = 0; lx < validW; ++lx) {
-                int local;
-                int dr;
-                int dc;
-                if constexpr (Dir == NormalGridSliceDirection::XY) {
-                    local = lz; dr = rowOffset + ly; dc = colOffset + lx;
-                } else if constexpr (Dir == NormalGridSliceDirection::XZ) {
-                    local = ly; dr = rowOffset + lz; dc = colOffset + lx;
-                } else { // YZ
-                    local = lx; dr = rowOffset + lz; dc = colOffset + ly;
+                const int slot = sliceForLocal[lx];
+                if (slot < 0) continue;
+                uint8_t* out = targets[slot].binarySlice->ptr<uint8_t>(rowOffset + lz) + colOffset;
+                uint8_t on = 0;
+                for (int ly = 0; ly < validH; ++ly) {
+                    const bool v = plane[ly * W + lx] >= threshold;
+                    out[ly] = v ? static_cast<uint8_t>(255) : static_cast<uint8_t>(0);
+                    on |= v;
                 }
+                any[slot] |= on;
+            }
+        } else {
+            // A chunk row lies in one slice (local = lz for XY, ly for XZ), along a slice row.
+            for (int ly = 0; ly < validH; ++ly) {
+                const int local = Dir == NormalGridSliceDirection::XY ? lz : ly;
                 const int slot = sliceForLocal[local];
                 if (slot < 0) continue;
-                const bool on = row[lx] >= threshold;
-                targets[slot].binarySlice->ptr<uint8_t>(dr)[dc] =
-                    on ? static_cast<uint8_t>(255) : static_cast<uint8_t>(0);
-                if (on) {
-                    anyFlags[slot].store(1, std::memory_order_relaxed);
+                const int dr = rowOffset + (Dir == NormalGridSliceDirection::XY ? ly : lz);
+                const uint8_t* row = chunk + (lz * H + ly) * W;
+                uint8_t* out = targets[slot].binarySlice->ptr<uint8_t>(dr) + colOffset;
+                uint8_t on = 0;
+                for (int lx = 0; lx < validW; ++lx) {
+                    const bool v = row[lx] >= threshold;
+                    out[lx] = v ? static_cast<uint8_t>(255) : static_cast<uint8_t>(0);
+                    on |= v;
                 }
+                any[slot] |= on;
             }
         }
     }
+    for (size_t slot = 0; slot < any.size(); ++slot)
+        if (any[slot]) anyFlags[slot].store(1, std::memory_order_relaxed);
 }
 
 }  // namespace detail
